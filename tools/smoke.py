@@ -1,12 +1,18 @@
-"""Smoke test: import every module and exercise the read-only paths."""
-import os, sys, json, traceback
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "host"))
-sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "host")))
+"""Smoke test: import core host and webui modules and exercise read-only paths."""
+import json
+import os
+import sys
+import traceback
 
 HOST = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "host"))
-sys.path.insert(0, HOST)
+WEBUI = os.path.join(HOST, "webui")
+for d in (HOST, WEBUI):
+    if d not in sys.path:
+        sys.path.insert(0, d)
 
 fails = []
+
+
 def step(name, fn):
     try:
         r = fn()
@@ -17,6 +23,7 @@ def step(name, fn):
         fails.append((name, e))
         print("FAIL %-28s %s: %s" % (name, type(e).__name__, e))
         return None
+
 
 import win_display as wd
 import paths as p
@@ -36,7 +43,8 @@ import adb
 step("Adb()", lambda: adb.Adb().version())
 import capture
 step("list_hardware_encoders", lambda: sorted(capture.list_hardware_encoders()))
-step("split_access_units", lambda: capture.split_access_units(b"\x00\x00\x01\x67xx\x00\x00\x01\x68yy\x00\x00\x01\x65zz"))
+step("split_access_units", lambda: capture.split_access_units(
+    b"\x00\x00\x01\x67xx\x00\x00\x01\x68yy\x00\x00\x01\x65zz"))
 import server
 step("server.header", lambda: server.header(1920, 1080, 60))
 import vdd
@@ -45,10 +53,10 @@ import session
 s = step("Session()", session.Session)
 if s:
     step("session.describe", s.describe)
-
-# tkinter must be importable and Tk constructible
-import tkinter
-step("tkinter version", lambda: tkinter.TkVersion)
+import bridge
+import caption
+import window
+step("webui modules", lambda: (bridge.Bridge.__name__, caption.Caption.__name__, window.Win.__name__))
 
 print()
 if fails:

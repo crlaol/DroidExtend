@@ -223,9 +223,9 @@ DroidExtend 使用说明   v{ver}
      正在投屏会先自动「停止」，不会留下一块挂在桌面上的空屏。
 
   Q: 通知能关吗？能只通知失败、不通知成功？（1.9.1）
-  A: 能。≡ → 设置 → 通知 是一个总开关「用系统通知告诉我这些事」加七类分开勾：
+  A: 能。≡ → 设置 → 通知 是一个总开关「用系统通知告诉我这些事」加六类分开勾：
      开机自动投屏开始 / 我按开始投屏 / 投屏失败或中断 / 虚拟显示器驱动事件 /
-     有新版本 / 手机端 App 需要更新 / 其它。默认除了「我按开始投屏」之外都是开的——
+     手机端 App 需要更新 / 其它。默认除了「我按开始投屏」之外都是开的——
      自己刚点完的按钮再弹一条，多数人嫌吵。
      「发一条测试通知」可以立刻验证通不通。发不出来最常见的原因是 Windows
      设置里关掉了本程序的通知，或者开着「专注助手」。
@@ -265,14 +265,10 @@ DroidExtend 使用说明   v{ver}
      把这几行一起发到 issue 里，就能分清是「主机没发」还是「手机收了没显示」。
      README 里「华为 / 鸿蒙设备」一节有更完整的排查顺序。
 
-【七、设置、更新与文件位置】
+【七、设置与文件位置】
   · 你改过的参数会自动记住，下次打开软件还是上次的配置。
   · 设置文件： 程序目录里的 settings.json（1.6.6 起所有数据都在安装目录里）
     （≡ → 设置 → 关于 →「打开配置目录」可以直接打开）
-  · ≡ → 设置 → 关于 →「检查更新」会去 GitHub 上查有没有新版本；
-    勾了「启动时自动检查新版本」，程序每次启动也会自己查一次。
-  · 同一页的「测试版也算上」打开后，检查更新会把测试版一起看。
-    测试版是拿来试新东西的，可能不稳；不想尝鲜就别勾。
   · 程序目录里的 README.md 有更完整的说明；开发日志.md 记录了它是怎么做出来的。
 
 【八、它用到的别人的东西（在此致谢）】
@@ -639,16 +635,11 @@ DroidExtend manual   v{ver}
      host never sent or the phone received and never showed.  The "Huawei / HarmonyOS"
      section of the README has the full order to try.
 
-[7] Settings, updates and where the files live
+[7] Settings and where the files live
   . Your settings are remembered; the next launch starts where you left off.
   . Settings file: settings.json in the program folder (since 1.6.6 every file the
     program writes lives in the install folder)
     (≡ -> Settings -> About -> "Open the config folder" opens it for you)
-  . ≡ -> Settings -> About -> "Check for updates" asks GitHub whether a newer version
-    exists; with "check at start-up" ticked the program also asks by itself on every
-    launch.
-  . Tick "include pre-releases" on the same page and that check looks at betas too.
-    A beta exists to try new things and can be rough -- leave it off if you do not want that.
   . README.md in the program folder has the longer story, and the development log
     (Chinese) records how the thing was built.
 

@@ -295,7 +295,21 @@ def build_apk():
     say("  -> %s (%d bytes)" % (apk, os.path.getsize(apk)))
 
 
+def build_accel():
+    """Rebuild the optional Rust native accelerator (host/_dx_accel.pyd) if cargo is available."""
+    script = os.path.join(ROOT, "native", "build.py")
+    if not os.path.isfile(script) or not shutil.which("cargo"):
+        return
+    say("  building Rust native accelerator (host/_dx_accel.pyd) ...")
+    p = subprocess.run([sys.executable, script], cwd=ROOT, capture_output=True)
+    out = (p.stdout + p.stderr).decode("utf-8", "replace")
+    if p.returncode != 0:
+        say(out[-2000:])
+        say("  WARN: Rust native accelerator build failed; continuing with existing/pure-Python fallback")
+
+
 def build_exe():
+    build_accel()
     say("  building DroidExtend.exe (PyInstaller) ...")
     pb = os.path.join(HERE, "pybuild")
     webui = os.path.join(HOST, "webui")
@@ -315,6 +329,7 @@ def build_exe():
            "--add-data", os.path.join(webui, "web") + os.pathsep + "web",
            "--collect-all", "webview",
            "--hidden-import", "clr",
+           "--hidden-import", "_dx_accel",
            "--distpath", os.path.join(pb, "out"),
            "--workpath", os.path.join(pb, "work"),
            "--specpath", pb,

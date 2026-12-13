@@ -25,6 +25,8 @@ public final class InputQueueTest {
         emptyAfterDrain();
         coordinatesArePackedLittleEndian();
         staleMoveIsOverwritten();
+        scrollAndNoticePreserveLastPosition();
+        orderPreservedAfterOverflow();
         if (failed != 0) {
             System.out.println("FAILED: " + failed + " check(s)");
             System.exit(1);
@@ -162,6 +164,38 @@ public final class InputQueueTest {
         check(q.takeMergedMoves() == 2, "two stale positions were overwritten");
         byte[] batch = q.drain(1000, 16);
         check(coordX(batch, 0) == 3, "the newest position is what goes out");
+    }
+
+    /** SCROLL and NOTICE do not carry pointer coords and must not clobber lastX/lastY. */
+    private static void scrollAndNoticePreserveLastPosition() {
+        InputQueue q = new InputQueue();
+        q.add(InputQueue.DOWN, 420, 510, 0);
+        for (int i = 1; i < InputQueue.MAX_EVENTS; i++) {
+            q.add(InputQueue.SCROLL, 0, 0, 1);
+        }
+        // Trigger overflow with a NOTICE (x=1, y=0) -- repair UP must still aim at (420, 510)!
+        q.add(InputQueue.NOTICE, 1, 0, 0);
+        byte[] batch = q.drain(1000, 16);
+        check(coordX(batch, 0) == 420 && coordY(batch, 0) == 510,
+                "repair release keeps last touch position across SCROLL/NOTICE");
+    }
+
+    /** After an overflow clears stale events, subsequent DOWN-MOVE-UP ordering stays intact. */
+    private static void orderPreservedAfterOverflow() {
+        InputQueue q = new InputQueue();
+        for (int i = 0; i < InputQueue.MAX_EVENTS; i++) {
+            q.add(InputQueue.SCROLL, 0, 0, 1);
+        }
+        q.add(InputQueue.DOWN, 10, 10, 0);  // overflows the 256 scrolls
+        q.add(InputQueue.MOVE, 20, 20, 0);
+        q.add(InputQueue.UP, 30, 30, 0);
+        int[] acts = actions(q.drain(1000, 16));
+        check(acts.length == 4
+                        && acts[0] == InputQueue.UP
+                        && acts[1] == InputQueue.DOWN
+                        && acts[2] == InputQueue.MOVE
+                        && acts[3] == InputQueue.UP,
+                "after overflow: repair UP, then DOWN, MOVE, UP in exact order");
     }
 
     // -------------------------------------------------------------- helpers

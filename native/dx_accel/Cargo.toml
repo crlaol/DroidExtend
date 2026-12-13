@@ -1,0 +1,19 @@
+[package]
+name = "dx_accel"
+version = "0.1.0"
+edition = "2021"
+description = "Rust native accelerator for DroidExtend hot paths (bitstream splitting, cursor analysis, touch coalescing, DXS3 framing)"
+
+[lib]
+name = "_dx_accel"
+crate-type = ["cdylib"]
+
+[dependencies]
+memchr = "2.7"
+pyo3 = { version = "0.24", features = ["extension-module", "abi3-py311"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

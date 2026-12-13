@@ -4,169 +4,173 @@ import android.content.Context;
 import android.graphics.Canvas;
 import android.graphics.Paint;
 import android.graphics.RectF;
+import android.graphics.Typeface;
 import android.view.MotionEvent;
 import android.view.View;
+import android.view.ViewConfiguration;
 
+import java.util.ArrayList;
 import java.util.Locale;
 
 /**
- * The overlay: a couple of lines of small light text, plus a draggable button.
+ * Fullscreen MD3 overlay: calm waiting card before the first frame, translucent
+ * tonal pill read-out during streaming, and a draggable settings FAB.
  *
- * This started life as a 370dp panel with a background, a separator and five
- * label/value rows.  It was accurate and completely in the way: a solid block
- * covering the top-left corner of the desktop, which is exactly where Windows
- * puts window titles and menus.  It is now the shape every remote-desktop app
- * settles on -- small, light, shadowed text that reads over any wallpaper and
- * hides nothing:
- *
- *      ● 2560 × 1600 · 60 fps
- *        6.25 Mbps · 6 ms
- *        NVENC VBR Q18
- *
- * There is no layout XML behind this.  Everything is painted in onDraw with
- * pre-built Paints, because the numbers change twice a second and inflating or
- * re-laying-out views at that rate on top of a video decoder is how you turn
- * "60 fps" into "48 fps".
- *
- * The button can be dragged anywhere and remembers where it was put, because
- * "top-right" is not the same corner for everyone -- and it is the only way back
- * into the settings once the read-out is hiding something.  Touches that are
- * not the button fall through to the video surface, so the desktop stays
- * clickable.
+ * Formatted text and wrapped lines are cached on state/size changes so onDraw()
+ * performs zero string allocations or layout passes.
  */
 public class HudView extends View {
 
     public interface Listener {
         void onGear();
-        /** The button was dragged; fractions are 0..1 of the view. */
         void onGearMoved(float fx, float fy);
     }
 
+    public static final float[] GEAR_DP = {18f, 21f, 26f, 32f};
+    private static final float[] GEAR_KNOBS = {0.35f, -0.25f, 0.2f};
+
     private final Paint textPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint subPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
-    private final Paint shadowPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint latPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint pillBgPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint pillEdgePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint dotPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+
     private final Paint gearPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint gearBgPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint gearPressBg = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint gearEdgePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+
+    private final Paint waitCanvasPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint waitCardPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint waitBadgePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint waitHintBgPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint waitIconPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint centrePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint centreSubPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint centreHintPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
 
-    /**
-     * Button sizes in dp, in the order the settings cycle through them.
-     *
-     * One size cannot fit both a 6 inch phone held in the hand and a 13 inch
-     * tablet on a stand, so the size is a preference now; index 1 is the 21dp
-     * the button always had.
-     */
-    public static final float[] GEAR_DP = {18f, 21f, 26f, 32f};
-    private float gearDp = GEAR_DP[1];
+    private final RectF workRect = new RectF();
+    private final RectF iconRect = new RectF();
 
     private final float d;
-    private final int cText;
-    private final int cDim;
-    private final int cGood;
-    private final int cWarn;
-    private final int cBad;
-    private final int cShadow;
+    private final float sd;
+    private final int cText, cDim, cGood, cWarn, cBad;
+    private final int cOnPrimaryContainer, cFabStroke, cFabStrokePressed;
+    private final float dragSlop;
 
+    private float gearDp = GEAR_DP[1];
     private Listener listener;
     private Stats stats = new Stats();
     private String note = "";
-    // Empty means "say the default": the text is picked at draw time so it is
-    // already in whatever language the user chose.
     private String status = "";
     private boolean streaming;
     private boolean panelWanted = true;
     private boolean gearShown = true;
     private boolean everConnected;
 
-    // Button position, as a fraction of the view, remembered across runs.
-    private float gearFx = 1f;
-    private float gearFy = 0f;
-    private float gearCx;
-    private float gearCy;
-    private float gearR;
-    private float downX;
-    private float downY;
-    private final float dragSlop;
-    private float dragDx;
-    private float dragDy;
-    private boolean dragging;
-    private boolean moved;
+    // Cached readout strings & measured widths (zero allocations in onDraw).
+    private String rHead = "";
+    private String rRate = "— Mbps";
+    private String rLat = "";
+    private float rHeadW, rRateW, rLatW, rNoteW;
+
+    // Cached waiting-card wrapped lines (rebuilt only on size change).
+    private String[] waitSubLines = new String[0];
+    private String[] waitHintLines = new String[0];
+    private float waitHintMaxW;
+    private int waitLayoutW;
+
+    private float gearFx = 1f, gearFy = 0f;
+    private float gearCx, gearCy, gearR;
+    private float downX, downY, dragDx, dragDy;
+    private boolean dragging, moved;
 
     public HudView(Context ctx) {
         super(ctx);
         d = getResources().getDisplayMetrics().density;
-        cText = getResources().getColor(R.color.hud_light);
-        cDim = getResources().getColor(R.color.hud_light_dim);
-        cGood = getResources().getColor(R.color.hud_good);
-        cWarn = getResources().getColor(R.color.hud_warn);
-        cBad = getResources().getColor(R.color.hud_bad);
-        cShadow = getResources().getColor(R.color.hud_shadow);
+        sd = getResources().getDisplayMetrics().scaledDensity;
+        cText = getResources().getColor(R.color.md_on_surface);
+        cDim = getResources().getColor(R.color.md_on_surface_variant);
+        cGood = getResources().getColor(R.color.md_good);
+        cWarn = getResources().getColor(R.color.md_warn);
+        cBad = getResources().getColor(R.color.md_bad);
+        cOnPrimaryContainer = getResources().getColor(R.color.md_on_primary_container);
+        cFabStroke = getResources().getColor(R.color.hud_fab_stroke);
+        cFabStrokePressed = getResources().getColor(R.color.hud_fab_stroke_pressed);
+
+        Typeface medium = Typeface.create("sans-serif-medium", Typeface.NORMAL);
 
         textPaint.setColor(cText);
-        textPaint.setTextSize(sp(12));
-        textPaint.setTypeface(android.graphics.Typeface.create("sans-serif-medium",
-                android.graphics.Typeface.NORMAL));
+        textPaint.setTextSize(sp(11.5f));
+        textPaint.setTypeface(medium);
+
         subPaint.setColor(cDim);
         subPaint.setTextSize(sp(10.5f));
-        shadowPaint.setColor(cShadow);
-        shadowPaint.setTextSize(sp(12));
-        shadowPaint.setTypeface(android.graphics.Typeface.create("sans-serif-medium",
-                android.graphics.Typeface.NORMAL));
+
+        latPaint.setColor(cGood);
+        latPaint.setTextSize(sp(10.5f));
+        latPaint.setTypeface(medium);
+
+        pillBgPaint.setColor(getResources().getColor(R.color.hud_pill_bg));
+        pillBgPaint.setStyle(Paint.Style.FILL);
+        pillEdgePaint.setColor(getResources().getColor(R.color.hud_pill_stroke));
+        pillEdgePaint.setStyle(Paint.Style.STROKE);
+        pillEdgePaint.setStrokeWidth(dp(1f));
+
         dotPaint.setStyle(Paint.Style.FILL);
 
         gearPaint.setColor(cText);
         gearPaint.setStyle(Paint.Style.STROKE);
         gearPaint.setStrokeCap(Paint.Cap.ROUND);
-        // The button sits on live video, so it keeps a translucent fill -- but
-        // a neutral charcoal rather than the old blue-black, and a hairline
-        // edge so it reads as a control instead of a smudge.
-        gearBgPaint.setColor(0x800E0F12);
+        gearPaint.setStrokeJoin(Paint.Join.ROUND);
+
+        gearBgPaint.setColor(getResources().getColor(R.color.hud_fab_bg));
         gearBgPaint.setStyle(Paint.Style.FILL);
-        gearPressBg.setColor(0xB30E0F12);
+        gearPressBg.setColor(getResources().getColor(R.color.hud_fab_pressed));
         gearPressBg.setStyle(Paint.Style.FILL);
         gearEdgePaint.setStyle(Paint.Style.STROKE);
-        gearEdgePaint.setStrokeWidth(dp(1));
+        gearEdgePaint.setStrokeWidth(dp(1f));
+
+        waitCanvasPaint.setColor(getResources().getColor(R.color.md_surface));
+        waitCanvasPaint.setStyle(Paint.Style.FILL);
+        waitCardPaint.setColor(getResources().getColor(R.color.md_surface_low));
+        waitCardPaint.setStyle(Paint.Style.FILL);
+        waitBadgePaint.setColor(getResources().getColor(R.color.md_primary_container));
+        waitBadgePaint.setStyle(Paint.Style.FILL);
+        waitHintBgPaint.setColor(getResources().getColor(R.color.md_surface_container));
+        waitHintBgPaint.setStyle(Paint.Style.FILL);
+
+        waitIconPaint.setColor(cOnPrimaryContainer);
+        waitIconPaint.setStyle(Paint.Style.STROKE);
+        waitIconPaint.setStrokeCap(Paint.Cap.ROUND);
+        waitIconPaint.setStrokeJoin(Paint.Join.ROUND);
+        waitIconPaint.setStrokeWidth(dp(1.9f));
 
         centrePaint.setColor(cText);
-        centrePaint.setTextSize(sp(19));
-        centrePaint.setTypeface(android.graphics.Typeface.create("sans-serif-medium",
-                android.graphics.Typeface.NORMAL));
+        centrePaint.setTextSize(sp(18f));
+        centrePaint.setTypeface(medium);
         centrePaint.setTextAlign(Paint.Align.CENTER);
+
         centreSubPaint.setColor(cDim);
-        centreSubPaint.setTextSize(sp(14));
+        centreSubPaint.setTextSize(sp(13f));
         centreSubPaint.setTextAlign(Paint.Align.CENTER);
-        // The same threshold the system uses to tell a tap from a scroll.  The
-        // old 9dp was measured from the button centre instead of from the
-        // finger's own landing point, so a tap that landed anywhere but the
-        // middle counted as movement before the finger had moved at all.
-        dragSlop = Math.max(dp(8f), android.view.ViewConfiguration.get(ctx)
-                .getScaledTouchSlop());
+
+        centreHintPaint.setColor(cDim);
+        centreHintPaint.setTextSize(sp(11.5f));
+        centreHintPaint.setTextAlign(Paint.Align.CENTER);
+
+        dragSlop = Math.max(dp(8f), ViewConfiguration.get(ctx).getScaledTouchSlop());
+        rebuildReadoutCache();
     }
 
-    private float dp(float v) {
-        return v * d;
-    }
+    private float dp(float v) { return v * d; }
+    private float sp(float v) { return v * sd; }
 
-    private float sp(float v) {
-        return v * getResources().getDisplayMetrics().scaledDensity;
-    }
+    public void setListener(Listener l) { listener = l; }
 
-    public void setListener(Listener l) {
-        listener = l;
-    }
-
-    /**
-     * Button size, 0 (small) to 3 (extra large).  Out of range values clamp.
-     *
-     * The hit area is never smaller than the ink, and never smaller than a
-     * finger: see onGear().
-     */
     public void setGearSize(int level) {
-        int i = level < 0 ? 0 : (level >= GEAR_DP.length ? GEAR_DP.length - 1 : level);
+        int i = Math.max(0, Math.min(GEAR_DP.length - 1, level));
         gearDp = GEAR_DP[i];
         gearR = dp(gearDp);
         layoutGear();
@@ -174,36 +178,24 @@ public class HudView extends View {
     }
 
     public void setPanelWanted(boolean on) {
-        panelWanted = on;
-        invalidate();
+        if (panelWanted != on) {
+            panelWanted = on;
+            invalidate();
+        }
     }
 
-    /**
-     * Hide the button itself.
-     *
-     * The settings sheet already covers the picture with its own scrim, and a
-     * button floating above that scrim at full brightness reads as something
-     * you can still press -- it cannot be, because the sheet is in the way.
-     */
     public void setGearShown(boolean on) {
-        gearShown = on;
-        invalidate();
+        if (gearShown != on) {
+            gearShown = on;
+            invalidate();
+        }
     }
 
-    /** Place the button: fractions of the view, 0..1. */
     public void setGearFraction(float fx, float fy) {
         gearFx = clamp01(fx);
         gearFy = clamp01(fy);
         layoutGear();
         invalidate();
-    }
-
-    public float gearFractionX() {
-        return gearFx;
-    }
-
-    public float gearFractionY() {
-        return gearFy;
     }
 
     private static float clamp01(float v) {
@@ -216,65 +208,79 @@ public class HudView extends View {
         if (isStreaming) {
             everConnected = true;
         }
+        rebuildReadoutCache();
         invalidate();
     }
 
     public void setNote(String n) {
         note = n == null ? "" : n;
+        rNoteW = note.isEmpty() ? 0f : subPaint.measureText(note);
         invalidate();
     }
 
     public void setStats(Stats s) {
-        stats = s;
+        stats = s != null ? s : new Stats();
+        rebuildReadoutCache();
         invalidate();
     }
 
-    private int latencyColor() {
-        if (stats.latencyMs < 0) {
-            return cDim;
+    private void rebuildReadoutCache() {
+        if (streaming) {
+            StringBuilder sb = new StringBuilder(36);
+            if (stats.width > 0) {
+                sb.append(stats.width).append(" × ").append(stats.height);
+            } else {
+                sb.append("—");
+            }
+            double shown = stats.shownFps > 0 ? stats.shownFps : stats.streamFps;
+            if (shown > 0) {
+                sb.append(" · ").append(Math.round(shown)).append(" fps");
+            }
+            if (stats.streamFps > shown + 1.0) {
+                sb.append(Lang.t("（收 ", " (in "))
+                        .append(Math.round(stats.streamFps))
+                        .append(Lang.t("）", ")"));
+            }
+            if (stats.screenHz > 0) {
+                sb.append(Lang.t(" · 屏 ", " · panel "))
+                        .append(Math.round(stats.screenHz)).append(" Hz");
+            }
+            rHead = sb.toString();
+        } else {
+            rHead = status.isEmpty() ? Lang.t("正在重连…", "Reconnecting…") : status;
         }
-        if (stats.latencyMs <= 18) {
-            return cGood;
-        }
-        if (stats.latencyMs <= 40) {
-            return cWarn;
-        }
-        return cBad;
-    }
-
-    private String line1() {
-        String size = stats.width > 0
-                ? String.format(Locale.US, "%d × %d", stats.width, stats.height) : "—";
-        // The first fps is what is actually on the screen -- frames the decoder
-        // handed to the surface.  When the decoder is saturated it drops units,
-        // so received frames can be higher; that difference is the whole reason
-        // the picture can look choppier than the configured rate suggests, so it
-        // is shown rather than hidden.
-        double shown = stats.shownFps > 0 ? stats.shownFps : stats.streamFps;
-        if (shown > 0) {
-            // "显示" is deliberate: this is the rate frames actually reach the
-            // screen at, not the rate they arrive at.
-            size += String.format(Locale.US, " · 显示 %.0f fps", shown);
-        }
-        if (stats.streamFps > shown + 1.0) {
-            size += String.format(Locale.US, "（收 %.0f）", stats.streamFps);
-        }
-        if (stats.screenHz > 0) {
-            // The stream rate and the panel rate are different numbers on
-            // purpose: 60 fps of video on a 120 Hz screen is normal.  Without
-            // this the overlay's "fps" reads like a claim about the display.
-            size += String.format(Locale.US, "（屏 %.0f Hz）", stats.screenHz);
-        }
-        return size;
-    }
-
-    private String line2() {
-        String s = stats.mbps > 0
+        rRate = stats.mbps > 0
                 ? String.format(Locale.US, "%.2f Mbps", stats.mbps) : "— Mbps";
-        if (stats.latencyMs >= 0) {
-            s += String.format(Locale.US, " · %.0f ms", stats.latencyMs);
+        rLat = stats.latencyMs >= 0
+                ? (" · " + Math.round(stats.latencyMs) + " ms") : "";
+
+        rHeadW = textPaint.measureText(rHead);
+        rRateW = subPaint.measureText(rRate);
+        rLatW = rLat.isEmpty() ? 0f : latPaint.measureText(rLat);
+    }
+
+    private void rebuildWaitingLayout(int viewW) {
+        waitLayoutW = viewW;
+        float maxCardW = Math.min(dp(420f), viewW - dp(40f));
+        float innerW = Math.max(dp(120f), maxCardW - dp(48f));
+        String sub = Lang.t("用数据线连上电脑，然后在电脑端点「开始投屏」",
+                "Connect this device to your PC with a USB cable, then tap Start on the PC.");
+        String hint = Lang.t("拖动右上角按钮可移动 · 点按打开设置",
+                "Drag the top-right button to move · Tap for settings");
+        waitSubLines = wrapLines(sub, centreSubPaint, innerW);
+        waitHintLines = wrapLines(hint, centreHintPaint, innerW - dp(24f));
+        float maxW = 0f;
+        for (String line : waitHintLines) {
+            maxW = Math.max(maxW, centreHintPaint.measureText(line));
         }
-        return s;
+        waitHintMaxW = maxW;
+    }
+
+    private int latencyColor() {
+        if (stats.latencyMs < 0) return cDim;
+        if (stats.latencyMs <= 18) return cGood;
+        if (stats.latencyMs <= 40) return cWarn;
+        return cBad;
     }
 
     @Override
@@ -282,20 +288,20 @@ public class HudView extends View {
         super.onSizeChanged(w, h, ow, oh);
         gearR = dp(gearDp);
         layoutGear();
+        if (w > 0 && w != waitLayoutW) {
+            rebuildWaitingLayout(w);
+        }
     }
 
     private void layoutGear() {
-        float m = dp(9) + gearR;
-        float x = m + clamp01(gearFx) * Math.max(0f, getWidth() - 2 * m);
-        float y = m + clamp01(gearFy) * Math.max(0f, getHeight() - 2 * m);
-        gearCx = x;
-        gearCy = y;
+        float m = dp(12) + gearR;
+        gearCx = m + clamp01(gearFx) * Math.max(0f, getWidth() - 2 * m);
+        gearCy = m + clamp01(gearFy) * Math.max(0f, getHeight() - 2 * m);
     }
 
     @Override
     protected void onDraw(Canvas c) {
         super.onDraw(c);
-
         if (streaming || everConnected) {
             if (panelWanted) {
                 drawReadout(c);
@@ -308,193 +314,228 @@ public class HudView extends View {
         }
     }
 
-    /**
-     * The read-out: small light text with a hard shadow, no panel.
-     *
-     * The shadow is drawn as four offset copies of the glyphs rather than
-     * setShadowLayer, which silently does nothing on a hardware-accelerated
-     * canvas on some devices -- and a read-out you cannot read over a bright
-     * wallpaper is worse than no read-out.
-     */
     private void drawReadout(Canvas c) {
-        float x = dp(12);
-        float y = dp(16) + textPaint.getTextSize();
-        float gap = dp(17);
+        boolean hasNote = !note.isEmpty();
+        float dotR = dp(3.3f);
+        float dotSpan = dotR * 2f + dp(7f) + (streaming && stats.catchingUp ? dp(9f) : 0f);
+        float contentW = Math.max(dotSpan + rHeadW,
+                Math.max(dotSpan + rRateW + rLatW, hasNote ? dotSpan + rNoteW : 0f));
 
-        // status dot
-        float dotR = dp(3.4f);
+        float padX = dp(12f);
+        float padY = dp(8f);
+        float gap = Math.max(dp(15.5f), subPaint.getFontSpacing());
+        float lineH = textPaint.getTextSize();
+        float totalH = padY * 2f + lineH + gap + (hasNote ? gap : 0f) + dp(2f);
+
+        float left = dp(12f);
+        float top = dp(12f);
+        float maxW = Math.max(dp(120f), getWidth() - left * 2f);
+        float pillW = Math.min(maxW, padX * 2f + contentW);
+        float rad = dp(14f);
+
+        workRect.set(left, top, left + pillW, top + totalH);
+        c.drawRoundRect(workRect, rad, rad, pillBgPaint);
+        c.drawRoundRect(workRect, rad, rad, pillEdgePaint);
+
+        c.save();
+        c.clipRect(workRect);
+
+        float tx = left + padX;
+        float base1 = top + padY + lineH * 0.88f;
         int col = streaming ? latencyColor() : cWarn;
         dotPaint.setColor(col);
-        c.drawCircle(x + dotR, y - textPaint.getTextSize() * 0.3f, dotR, dotPaint);
+        float dotCy = base1 - lineH * 0.32f;
+        c.drawCircle(tx + dotR, dotCy, dotR, dotPaint);
         if (streaming && stats.catchingUp) {
             dotPaint.setColor(cWarn);
-            c.drawCircle(x + dp(9) + dotR, y - textPaint.getTextSize() * 0.3f, dotR, dotPaint);
+            c.drawCircle(tx + dp(9f) + dotR, dotCy, dotR, dotPaint);
         }
 
-        String head = streaming ? line1()
-                : (status.isEmpty() ? Lang.t("正在重连…", "Reconnecting…") : status);
-        drawShadowed(c, head, x + dotR * 2 + dp(6), y, textPaint);
-        drawShadowed(c, line2(), x + dotR * 2 + dp(6), y + gap, subPaint);
-        if (!note.isEmpty()) {
-            drawShadowed(c, note, x + dotR * 2 + dp(6), y + gap * 2, subPaint);
-        }
-    }
+        float textX = tx + dotSpan;
+        c.drawText(rHead, textX, base1, textPaint);
 
-    private void drawShadowed(Canvas c, String s, float x, float base, Paint p) {
-        if (s == null || s.isEmpty()) {
-            return;
+        float base2 = base1 + gap;
+        c.drawText(rRate, textX, base2, subPaint);
+        if (!rLat.isEmpty()) {
+            latPaint.setColor(col);
+            c.drawText(rLat, textX + rRateW, base2, latPaint);
         }
-        shadowPaint.setTextSize(p.getTextSize());
-        shadowPaint.setTypeface(p.getTypeface());
-        float o = dp(1);
-        c.drawText(s, x - o, base, shadowPaint);
-        c.drawText(s, x + o, base, shadowPaint);
-        c.drawText(s, x, base - o, shadowPaint);
-        c.drawText(s, x, base + o, shadowPaint);
-        if (p == textPaint) {
-            // The latency line is tinted, so take its colour from the live value.
-            p.setColor(cText);
+        if (hasNote) {
+            c.drawText(note, textX, base2 + gap, subPaint);
         }
-        c.drawText(s, x, base, p);
+        c.restore();
     }
 
     private void drawWaiting(Canvas c) {
-        float cx = getWidth() / 2f;
-        float cy = getHeight() / 2f;
-        String head = status.isEmpty()
-                ? Lang.t("正在查找电脑端…", "Looking for the PC…") : status;
-        c.drawText(head, cx, cy, centrePaint);
-        c.drawText(Lang.t("用数据线连上电脑，然后在电脑端点「开始投屏」",
-                        "Connect this phone to the PC with the USB cable, "
-                                + "then press \"Start\" on the PC"),
-                cx, cy + sp(26), centreSubPaint);
-        c.drawText(Lang.t("拖动右上角的按钮可以移动它，点一下打开设置",
-                        "Drag the top-right button to move it; tap it to open the settings"),
-                cx, cy + sp(46), centreSubPaint);
-    }
+        int w = getWidth();
+        int h = getHeight();
+        if (w <= 0 || h <= 0) {
+            return;
+        }
+        if (w != waitLayoutW) {
+            rebuildWaitingLayout(w);
+        }
+        c.drawRect(0f, 0f, w, h, waitCanvasPaint);
 
-    /**
-     * A "tune" glyph: three sliders, each with a knob at a different position.
-     * A cog drawn from eight radial stubs reads as a ship's wheel at this size;
-     * sliders stay legible and cost three lines and three dots.
-     *
-     * The plate under it is a rounded square, not a circle: the host window's
-     * controls are all rounded rectangles with a 1px edge, and a square sits
-     * flush in a corner the way a circle refuses to.
-     */
-    private void drawGear(Canvas c) {
-        // Pressed state, so a press that has not moved yet still answers.  The
-        // button used to only light up while dragging, which made a normal tap
-        // feel like the app had not heard it.
-        int ink = dragging ? cGood : cText;
-        float half = gearR * (dragging ? 1.06f : 1f);
-        float rad = dp(8);
-        RectF box = new RectF(gearCx - half, gearCy - half, gearCx + half, gearCy + half);
-        c.drawRoundRect(box, rad, rad, dragging ? gearPressBg : gearBgPaint);
-        gearEdgePaint.setColor(dragging ? 0x66FFFFFF : 0x33FFFFFF);
-        c.drawRoundRect(box, rad, rad, gearEdgePaint);
-        gearPaint.setStyle(Paint.Style.STROKE);
-        gearPaint.setStrokeWidth(dp(dragging ? 2.6f : 2.1f));
-        gearPaint.setColor(ink);
-        float span = gearR * 0.52f;
-        float[] knobs = {-0.34f, 0.30f, -0.04f};
-        dotPaint.setColor(ink);
-        for (int i = 0; i < 3; i++) {
-            float row = gearCy + gearR * (i - 1) * 0.36f;
-            c.drawLine(gearCx - span, row, gearCx + span, row, gearPaint);
-            c.drawCircle(gearCx + span * knobs[i], row, dp(2.8f), dotPaint);
+        float maxCardW = Math.min(dp(420f), w - dp(40f));
+        float padY = dp(24f);
+        float innerW = Math.max(dp(120f), maxCardW - dp(48f));
+        String head = status.isEmpty() ? Lang.t("正在查找电脑端…", "Looking for the PC…") : status;
+
+        float badgeD = dp(54f);
+        float headGap = dp(18f);
+        float headH = centrePaint.getTextSize();
+        float subGap = dp(10f);
+        float subStep = Math.max(sp(19f), centreSubPaint.getFontSpacing());
+        float hintGap = dp(18f);
+        float hintStep = Math.max(sp(16f), centreHintPaint.getFontSpacing());
+        float hintPadY = dp(8f);
+        float hintPillH = waitHintLines.length * hintStep + hintPadY * 2f;
+
+        float cardH = padY * 2f + badgeD + headGap + headH + subGap
+                + waitSubLines.length * subStep + hintGap + hintPillH;
+        float cx = w * 0.5f;
+        float cardL = cx - maxCardW * 0.5f;
+        float cardT = h * 0.5f - cardH * 0.5f;
+
+        workRect.set(cardL, cardT, cardL + maxCardW, cardT + cardH);
+        c.drawRoundRect(workRect, dp(28f), dp(28f), waitCardPaint);
+
+        float badgeCy = cardT + padY + badgeD * 0.5f;
+        c.drawCircle(cx, badgeCy, badgeD * 0.5f, waitBadgePaint);
+        drawLinkGlyph(c, cx, badgeCy, dp(26f));
+
+        float headY = badgeCy + badgeD * 0.5f + headGap + headH * 0.85f;
+        c.drawText(head, cx, headY, centrePaint);
+
+        float subY = headY + subGap + sp(12f);
+        for (int i = 0; i < waitSubLines.length; i++) {
+            c.drawText(waitSubLines[i], cx, subY + i * subStep, centreSubPaint);
+        }
+
+        float pillW = Math.min(innerW, waitHintMaxW + dp(28f));
+        float pillT = subY + Math.max(0, waitSubLines.length - 1) * subStep + hintGap;
+        workRect.set(cx - pillW * 0.5f, pillT, cx + pillW * 0.5f, pillT + hintPillH);
+        c.drawRoundRect(workRect, hintPillH * 0.5f, hintPillH * 0.5f, waitHintBgPaint);
+
+        float hintTextY = pillT + hintPadY + sp(12.2f);
+        for (int i = 0; i < waitHintLines.length; i++) {
+            c.drawText(waitHintLines[i], cx, hintTextY + i * hintStep, centreHintPaint);
         }
     }
 
-    /**
-     * Is this touch on the button?
-     *
-     * The target is deliberately larger than the drawn plate: 28dp was hard to
-     * hit with a finger on glass, and this button is the only way back into the
-     * settings once the read-out covers something.  34dp across is the smallest
-     * that still feels like a button rather than a skilful aim.
-     */
+    private void drawLinkGlyph(Canvas c, float cx, float cy, float size) {
+        float u = size / 24f;
+        float ox = cx - 12f * u;
+        float oy = cy - 12f * u;
+        iconRect.set(ox + 2f * u, oy + 4.5f * u, ox + 15.5f * u, oy + 15f * u);
+        c.drawRoundRect(iconRect, 2.2f * u, 2.2f * u, waitIconPaint);
+        c.drawLine(ox + 6.5f * u, oy + 18.5f * u, ox + 11.5f * u, oy + 18.5f * u, waitIconPaint);
+        c.drawLine(ox + 8.8f * u, oy + 15f * u, ox + 8.8f * u, oy + 18.5f * u, waitIconPaint);
+
+        iconRect.set(ox + 15f * u, oy + 8.5f * u, ox + 22f * u, oy + 19.5f * u);
+        c.drawRoundRect(iconRect, 2f * u, 2f * u, waitBadgePaint);
+        c.drawRoundRect(iconRect, 2f * u, 2f * u, waitIconPaint);
+        c.drawLine(ox + 17.5f * u, oy + 17f * u, ox + 19.5f * u, oy + 17f * u, waitIconPaint);
+    }
+
+    private static String[] wrapLines(String text, Paint p, float maxW) {
+        if (text == null || text.isEmpty() || maxW <= 0f) {
+            return new String[]{""};
+        }
+        if (p.measureText(text) <= maxW) {
+            return new String[]{text};
+        }
+        ArrayList<String> out = new ArrayList<String>(3);
+        int start = 0, len = text.length();
+        while (start < len && out.size() < 4) {
+            int count = p.breakText(text, start, len, true, maxW, null);
+            if (count <= 0) break;
+            int end = start + count;
+            if (end < len) {
+                int spIdx = text.lastIndexOf(' ', end);
+                if (spIdx > start + count / 2) {
+                    end = spIdx + 1;
+                }
+            }
+            out.add(text.substring(start, end).trim());
+            start = end;
+        }
+        return out.toArray(new String[out.size()]);
+    }
+
+    private void drawGear(Canvas c) {
+        float half = gearR * (dragging ? 1.05f : 1f);
+        float rad = Math.min(half * 0.62f, dp(16f));
+        workRect.set(gearCx - half, gearCy - half, gearCx + half, gearCy + half);
+        c.drawRoundRect(workRect, rad, rad, dragging ? gearPressBg : gearBgPaint);
+        gearEdgePaint.setColor(dragging ? cFabStrokePressed : cFabStroke);
+        c.drawRoundRect(workRect, rad, rad, gearEdgePaint);
+
+        gearPaint.setStrokeWidth(dp(1.85f));
+        gearPaint.setColor(dragging ? cOnPrimaryContainer : cText);
+        float span = gearR * 0.48f;
+        float knobR = dp(2.3f);
+        for (int i = 0; i < 3; i++) {
+            float row = gearCy + gearR * (i - 1) * 0.34f;
+            float kx = gearCx + span * GEAR_KNOBS[i];
+            if (kx - knobR > gearCx - span) {
+                c.drawLine(gearCx - span, row, kx - knobR, row, gearPaint);
+            }
+            if (kx + knobR < gearCx + span) {
+                c.drawLine(kx + knobR, row, gearCx + span, row, gearPaint);
+            }
+            c.drawCircle(kx, row, knobR, gearPaint);
+        }
+    }
+
     private boolean onGear(MotionEvent e) {
-        float dx = Math.abs(e.getX() - gearCx);
-        float dy = Math.abs(e.getY() - gearCy);
-        float half = Math.max(gearR * 1.25f, dp(17f));
-        return dx <= half && dy <= half;
+        float half = Math.max(gearR * 1.25f, dp(22f));
+        return Math.abs(e.getX() - gearCx) <= half && Math.abs(e.getY() - gearCy) <= half;
     }
 
     @Override
     public boolean onTouchEvent(MotionEvent e) {
         switch (e.getActionMasked()) {
             case MotionEvent.ACTION_DOWN:
-                // Only the button is ours.  Returning false for everything else
-                // is what keeps the desktop underneath fully clickable;
-                // FrameLayout then hands this touch to the surface.
-                if (!gearShown || !onGear(e)) {
-                    return false;
-                }
+                if (!gearShown || !onGear(e)) return false;
                 dragging = true;
                 moved = false;
                 downX = e.getX();
                 downY = e.getY();
-                dragDx = e.getX() - gearCx;
-                dragDy = e.getY() - gearCy;
+                dragDx = downX - gearCx;
+                dragDy = downY - gearCy;
                 invalidate();
                 return true;
-
             case MotionEvent.ACTION_MOVE:
-                if (!dragging) {
-                    return false;
-                }
-                // A drag only starts once the finger has really travelled --
-                // but "travelled" is measured from where the finger went down,
-                // not from the button's centre.  Measuring from the centre was
-                // the bug behind issue #4: the button is 21dp across, so a tap
-                // near its rim (which is where people aim) was already further
-                // than the threshold from the centre, the very first move event
-                // set moved, and the tap came out as a drag -- the settings
-                // panel opened only when the finger hit the middle exactly and
-                // did not twitch.
-                if (!moved
-                        && Math.abs(e.getX() - downX) + Math.abs(e.getY() - downY)
-                        > dragSlop) {
+                if (!dragging) return false;
+                if (!moved && Math.abs(e.getX() - downX) + Math.abs(e.getY() - downY) > dragSlop) {
                     moved = true;
                 }
                 if (moved) {
-                    float m = dp(9) + gearR;
-                    float nx = Math.max(m, Math.min(getWidth() - m, e.getX() - dragDx));
-                    float ny = Math.max(m, Math.min(getHeight() - m, e.getY() - dragDy));
-                    gearCx = nx;
-                    gearCy = ny;
-                    float spanX = Math.max(1f, getWidth() - 2 * m);
-                    float spanY = Math.max(1f, getHeight() - 2 * m);
-                    gearFx = clamp01((nx - m) / spanX);
-                    gearFy = clamp01((ny - m) / spanY);
+                    float m = dp(12) + gearR;
+                    gearCx = Math.max(m, Math.min(getWidth() - m, e.getX() - dragDx));
+                    gearCy = Math.max(m, Math.min(getHeight() - m, e.getY() - dragDy));
+                    gearFx = clamp01((gearCx - m) / Math.max(1f, getWidth() - 2 * m));
+                    gearFy = clamp01((gearCy - m) / Math.max(1f, getHeight() - 2 * m));
                     invalidate();
                 }
                 return true;
-
             case MotionEvent.ACTION_UP:
-                if (!dragging) {
-                    return false;
-                }
+                if (!dragging) return false;
                 dragging = false;
                 invalidate();
                 if (moved) {
-                    if (listener != null) {
-                        listener.onGearMoved(gearFx, gearFy);
-                    }
+                    if (listener != null) listener.onGearMoved(gearFx, gearFy);
                 } else if (onGear(e) && listener != null) {
                     listener.onGear();
                 }
                 return true;
-
             case MotionEvent.ACTION_CANCEL:
-                if (!dragging) {
-                    return false;
-                }
+                if (!dragging) return false;
                 dragging = false;
                 invalidate();
                 return true;
-
             default:
                 return dragging;
         }

@@ -1,11 +1,4 @@
-"""The desktop UI, without the window.
-
-The old shell was Tk: every widget was also the place the state lived, so a
-redraw meant rebuilding widgets.  This one keeps the state in plain Python
-dictionaries and hands the page a snapshot of it; the page owns nothing but
-what it is drawing.  Everything that talks to Windows -- the virtual display,
-adb, the encoder, the settings file -- is the same code the Tk window used.
-"""
+"""Desktop UI state and actions; pywebview page and tray are its clients."""
 import os
 import sys
 import threading
@@ -17,20 +10,22 @@ HOST = os.path.dirname(HERE)
 if HOST not in sys.path:
     sys.path.insert(0, HOST)
 
+import applog                                                                # noqa: E402
 import changelog as cl                                                       # noqa: E402
 import i18n                                                                  # noqa: E402
 import manual as mn                                                          # noqa: E402
 import paths as paths_mod                                                    # noqa: E402
-from credits import credits, LICENSES                                        # noqa: E402
 import settings as st                                                        # noqa: E402
 import win_display as wd                                                     # noqa: E402
-from capture import (ENCODERS, NVENC_PRESETS, X264_PRESETS,                   # noqa: E402
-                     list_hardware_encoders, available_encoders)
-from paths import apk_path, adb_exe, ffmpeg_exe                              # noqa: E402
-from session import Session, DEFAULTS                                        # noqa: E402
-from version import (APP_NAME, APP_VERSION, APP_DATE, AUTHOR, OWNER,          # noqa: E402
-                     EMAILS, REPO_URL, RELEASES_URL, ISSUES_URL, HUAWEI_DOC_URL,
-                     app_title)
+from capture import (ENCODERS, NVENC_PRESETS, X264_PRESETS,                  # noqa: E402
+                     available_encoders, encoder_label)
+from credits import LICENSES, credits                                        # noqa: E402
+from paths import ROOT, adb_exe, apk_path, ffmpeg_exe                        # noqa: E402
+from server import HOST_PORT                                                 # noqa: E402
+from session import Session                                                  # noqa: E402
+from touch import INPUT_PORT                                                 # noqa: E402
+from version import (APP_DATE, APP_NAME, APP_VERSION, AUTHOR, EMAILS,        # noqa: E402
+                     ISSUES_URL, OWNER, REPO_URL, app_title)
 
 RESOLUTIONS = [
     (1280, 720), (1600, 720), (1600, 900), (1920, 864), (1920, 1080),
@@ -57,28 +52,42 @@ NOTIFY_KINDS = [
     ("manual", "我按开始投屏", "I pressed Start"),
     ("fail", "投屏失败或中断", "The stream failed or broke off"),
     ("driver", "虚拟显示器驱动事件", "Virtual display driver events"),
-    ("update", "有新版本", "A newer version exists"),
     ("apk", "手机端 App 需要更新", "The phone app needs an update"),
     ("misc", "其它", "Everything else"),
 ]
+
+_FPS_LIST = [str(v) for v in FPS_CHOICES]
+_BR_LIST = [str(v) for v in BITRATE_CHOICES]
+_Q_LIST = [str(v) for v in QUALITY_CHOICES]
+_RC_ITEMS = [{"v": v, "zh": zh, "en": en} for v, zh, en in RATE_CONTROL]
+_BE_ITEMS = [{"v": v, "zh": zh, "en": en} for v, zh, en in BACKENDS]
+_POS_ITEMS = [{"v": v, "zh": zh, "en": en} for v, zh, en in POSITIONS]
+_OFF_ITEMS = [{"v": v, "zh": zh, "en": en} for v, zh, en in OFF_MODES]
+_RC_VALS = {v for v, _, _ in RATE_CONTROL}
+_BE_VALS = {v for v, _, _ in BACKENDS}
+_POS_VALS = {v for v, _, _ in POSITIONS}
+_OFF_VALS = {v for v, _, _ in OFF_MODES}
+_CPU_PRESET_ENCODERS = frozenset(("libx264", "libx265", "h264_qsv", "hevc_qsv", "av1_qsv"))
 
 
 def custom_label():
     return i18n.t("自定义", "Custom")
 
 
-def _caption_zh_list(pairs):
-    return [{"v": v, "zh": zh, "en": en} for v, zh, en in pairs]
+def _first_line(text):
+    lines = (text or "").strip().splitlines()
+    return lines[0] if lines else ""
 
 
-class Core(object):
-    """State and actions; the window and the page are its two clients."""
+class Core:
+    """Application state and background actions."""
 
     def __init__(self):
         self.settings = st.load()
         i18n.set_lang(self.settings.get("language", "auto"))
         self.lang = i18n.lang()
         self._lock = threading.RLock()
+        self._op_lock = threading.Lock()
         self.log_lines = []
         self.log_seq = 0
         self.busy = False
@@ -91,51 +100,61 @@ class Core(object):
         self.display = ""
         self.driver = {"state": "unknown", "instance": "", "enabled": False}
         self.streaming = False
-        self._probed = []
-        self._enc_items = [k for k in ENCODERS if k in list_hardware_encoders()] or ["libx264"]
+
+        # Start immediately without blocking on ffmpeg; _probe_env populates real list.
+        saved_enc = str(self.settings.get("encoder") or "h264_nvenc")
+        init_encs = [saved_enc] if saved_enc in ENCODERS else ["h264_nvenc"]
+        if "libx264" not in init_encs:
+            init_encs.append("libx264")
+        self._enc_items = init_encs
         self._res_list = ["%dx%d" % r for r in RESOLUTIONS]
         self._hz_list = [str(h) for h in HZ_CHOICES]
+
         self._closing = False
-        self.update_info = None
-        self.upd = {}                 # download progress for the page
-        self.upd_msg = None           # one answer to a manual check
-        self._upd_busy = False
-        self._upd_dl_busy = False
-        self._upd_auto = False
-        self.on_quit = None           # main.py points this at bridge.quit_app
+        self.on_quit = None
+        self._tray_balloon = None
+        self._adb = None
         self._ask_rec = None
         self._ask_ev = None
         self._ask_seq = 0
         self._auto_cancel = threading.Event()
+        self._auto_begun = False
+        self._did_stream = False
+
+        applog.start(APP_VERSION)
         self.session = Session(log=self.log, on_notice=self._phone_notice)
         self.session.gpu_cb = self._on_gpu
         self.session.ask_install = self._ask_install
         self._say_hello()
+
         self._run_marker = os.path.join(os.path.dirname(st.where()), ".dx-running")
+        # Leave unset until _check_last_run finishes so start() truly waits for recovery.
         self._lastrun_done = threading.Event()
-        self._lastrun_done.set()
-        self._did_stream = False
-        threading.Thread(target=self._check_last_run, name="dx-lastrun",
-                         daemon=True).start()
+        threading.Thread(target=self._check_last_run, name="dx-lastrun", daemon=True).start()
         threading.Thread(target=self._probe_env, name="dx-probe", daemon=True).start()
         threading.Thread(target=self._tick_loop, name="dx-tick", daemon=True).start()
 
     # ------------------------------------------------------------------ log
     def log(self, msg, tag=None):
-        line = {"m": "" if msg is None else str(msg), "tag": tag or "", "n": 0,
-                "t": time.strftime("%H:%M:%S")}
+        text = "" if msg is None else str(msg)
+        line = {"m": text, "tag": tag or "", "n": 0, "t": time.strftime("%H:%M:%S")}
         with self._lock:
             self.log_seq += 1
             line["n"] = self.log_seq
             self.log_lines.append(line)
             if len(self.log_lines) > 4000:
                 del self.log_lines[:1000]
+        applog.line(text, tag)
         return line
 
     def log_since(self, seq):
+        seq = int(seq or 0)
         with self._lock:
-            out = [l for l in self.log_lines if l["n"] > int(seq or 0)]
-        return out[-800:]
+            if seq >= self.log_seq or not self.log_lines:
+                return []
+            first = self.log_lines[0]["n"]
+            start = max(0, seq - first + 1)
+            return self.log_lines[start:][-800:]
 
     def _say_hello(self):
         self.log("%s v%s 启动" % (APP_NAME, APP_VERSION))
@@ -147,35 +166,43 @@ class Core(object):
         if not apk:
             self.log("提示：双击 build_apk.bat 可以重新构建手机端安装包。", "err")
 
+    def set_tray_balloon(self, fn):
+        self._tray_balloon = fn
+
+    def _notify(self, kind, title, body):
+        if not self.settings.get("notify", True):
+            return
+        if kind and not self.settings.get("notify_" + kind, True):
+            return
+        try:
+            import notify as nf
+            nf.toast(title, body, balloon=self._tray_balloon, log=self.log)
+        except Exception:
+            pass
+
     # ------------------------------------------------------- session hooks
     def _phone_notice(self, code, msg):
-        """The phone said something about itself (screen off, app gone)."""
-        self.note = msg if code in ("off", "gone", "error") else ""
-        if code in ("off", "gone"):
+        self.note = msg if code in ("off", "gone", "error", "lost") else ""
+        if code in ("off", "gone", "lost"):
             self.dot = "yellow"
+            if code == "gone":
+                self._notify("fail", APP_NAME, msg)
 
     def _on_gpu(self, text):
         self.gpu = text or ""
 
     def _ask_install(self, old_code, new_code, new_name):
-        """Ask the page whether to replace the phone's app.
-
-        The Tk build put a messagebox in the middle of prepare_device(); here the
-        question goes out in the snapshot and this thread waits for act("answer").
-        A page nobody is looking at leaves the question hanging, so it times out
-        into "yes" -- the same answer this used to give without asking.
-        """
         self.log("手机端 App 是旧的（%s），程序里带的是 %s" % (old_code, new_name))
-        return bool(self._ask("installApp", {
-            "old": old_code, "new": new_code, "name": new_name}, timeout=300.0))
+        ans = self._ask("installApp", {"old": old_code, "new": new_code, "name": new_name},
+                        timeout=300.0)
+        # Timed out without user reply -> default to True as documented (unless closing).
+        return (not self._closing) if ans is None else bool(ans)
 
     def _ask(self, kind, payload, timeout=300.0):
-        """Publish a question for the page and block until it answers."""
         ev = threading.Event()
         with self._lock:
             self._ask_seq += 1
-            rec = {"id": self._ask_seq, "kind": kind, "payload": payload,
-                   "answer": None}
+            rec = {"id": self._ask_seq, "kind": kind, "payload": payload, "answer": None}
             self._ask_rec = rec
             self._ask_ev = ev
         ev.wait(timeout)
@@ -186,8 +213,7 @@ class Core(object):
 
     def answer_ask(self, aid, ok):
         with self._lock:
-            rec = self._ask_rec
-            ev = self._ask_ev
+            rec, ev = self._ask_rec, self._ask_ev
             if rec is None or ev is None or int(aid or 0) != rec["id"]:
                 return False
             rec["answer"] = bool(ok)
@@ -195,64 +221,55 @@ class Core(object):
             return True
 
     def _probe_env(self):
-        """The one-time reads that used to happen during Tk's startup."""
         try:
             import vdd as vd
             sizes, rates = vd.declared_modes()
             if sizes:
                 self._res_list = ["%dx%d" % s for s in sizes]
-                self._hz_list = [str(r) for r in rates] or list(HZ_CHOICES)
+                self._hz_list = [str(r) for r in rates] or [str(h) for h in HZ_CHOICES]
         except Exception:
             pass
         try:
-            self._probed = [k for k in ENCODERS if k in available_encoders()]
+            avail = available_encoders()
+            probed = [k for k in ENCODERS if k in avail]
+            if probed:
+                self._enc_items = probed
         except Exception:
-            self._probed = list(self._enc_items)
-        if self._probed:
-            self._enc_items = list(self._probed)
+            pass
         self.refresh_env()
-        try:
-            self.log("编码器检测完成: " + ", ".join(self._enc_items))
-        except Exception:
-            pass
+        self.log("编码器检测完成: " + ", ".join(self._enc_items))
 
     def refresh_env(self):
-        """Which display the virtual screen is on, and which GPU encodes it."""
         try:
             import vdd as vd
-            name = vd.live_name() if hasattr(vd, "live_name") else ""
+            name = vd.live_name()
             if name:
                 self.display = name
         except Exception:
             pass
         self._refresh_device()
 
-    def _refresh_device(self):
-        """The line next to the status dot: the phone, not the session geometry.
-
-        describe() gives 'extend 1920x1080@60 \\\\.\\DISPLAY31', which is an
-        implementation detail; what a person wants to see there is which phone
-        is plugged in, and that it is authorised.
-        """
-        try:
+    def _get_adb(self):
+        if self._adb is None:
             from adb import Adb
-            rows = Adb().devices()
+            self._adb = Adb()
+        return self._adb
+
+    def _refresh_device(self):
+        try:
+            rows = self._get_adb().devices()
         except Exception as exc:
-            rows = []
             self.device = i18n.t("adb 不可用：%s", "adb unavailable: %s") % exc
             return
         ready = [r for r in rows if r["state"] == "device"]
         if ready:
-            # adb.py's label carries the state tag and the serial in brackets --
-            # "24091RPADC  [device]  d1de99c4" -- which is what the diagnostics
-            # panel wants and what a person reading the status line does not.
             row = ready[0]
             model = (row.get("model") or "").strip()
             serial = row.get("serial") or ""
-            self.device = ("%s  ·  %s" % (model, serial)
-                           if model and model != serial else serial)
+            self.device = ("%s  ·  %s" % (model, serial)) if (model and model != serial) else serial
         elif rows:
-            self.device = i18n.t("已连接但未授权: ", "Connected but not authorised: ") +                 ", ".join(r["serial"] + "=" + r["state"] for r in rows)
+            self.device = (i18n.t("已连接但未授权: ", "Connected but not authorised: ")
+                           + ", ".join(r["serial"] + "=" + r["state"] for r in rows))
         else:
             self.device = i18n.t(
                 "没有检测到设备（用数据线连上，并打开 USB 调试）",
@@ -269,52 +286,51 @@ class Core(object):
 
     def form(self):
         s = self.settings
-        w = int(s.get("width", 1920))
-        h = int(s.get("height", 1080))
+        w, h = int(s.get("width", 1920)), int(s.get("height", 1080))
         res = "%dx%d" % (w, h)
         lst = self._res_list_full()
         custom = bool(s.get("custom_res")) or res not in lst
+
         enc = s.get("encoder", "h264_nvenc")
         if enc not in self._enc_items:
             enc = "h264_nvenc" if "h264_nvenc" in self._enc_items else self._enc_items[0]
         rc = str(s.get("rate_control", "vbr") or "vbr")
-        if rc not in [v for v, _z, _e in RATE_CONTROL]:
+        if rc not in _RC_VALS:
             rc = "vbr"
         be = str(s.get("backend", "auto") or "auto")
-        if be in ("ddagrab", "gdigrab"):
-            be = "auto"
-        if be not in [v for v, _z, _e in BACKENDS]:
+        if be not in _BE_VALS:
             be = "auto"
         pos = str(s.get("position", "right") or "right")
-        if pos not in [v for v, _z, _e in POSITIONS]:
+        if pos not in _POS_VALS:
             pos = "right"
         off = str(s.get("vdd_off_mode", "deep") or "deep")
-        if off not in [v for v, _z, _e in OFF_MODES]:
+        if off not in _OFF_VALS:
             off = "desk"
-        presets = X264_PRESETS if enc == "libx264" else NVENC_PRESETS
+
+        presets = X264_PRESETS if enc in _CPU_PRESET_ENCODERS else NVENC_PRESETS
         preset = s.get("preset", "p4")
         if preset not in presets:
-            preset = "veryfast" if enc == "libx264" else "p4"
+            preset = "veryfast" if enc in _CPU_PRESET_ENCODERS else "p4"
+
         notify = {"master": bool(s.get("notify", True))}
         for kind, _zh, _en in NOTIFY_KINDS:
-            notify[kind] = bool(s.get("notify_" + kind, kind in ("fail", "driver", "update", "apk")))
+            notify[kind] = bool(s.get("notify_" + kind, kind in ("fail", "driver", "apk")))
+
         return {
             "mode": s.get("mode", "extend"),
             "res": res,
             "resList": lst + [custom_label()],
             "custom": custom, "w": w, "h": h, "resCustom": custom_label(),
             "hz": int(s.get("hz", 60)), "hzList": self._hz_list,
-            "fps": int(s.get("fps", 60)), "fpsList": [str(v) for v in FPS_CHOICES],
-            "bitrate": int(s.get("bitrate_mbps", 40)),
-            "bitrateList": [str(v) for v in BITRATE_CHOICES],
-            "rc": rc, "rcList": _caption_zh_list(RATE_CONTROL),
-            "quality": int(s.get("quality", 20)),
-            "qualityList": [str(v) for v in QUALITY_CHOICES],
+            "fps": int(s.get("fps", 60)), "fpsList": _FPS_LIST,
+            "bitrate": int(s.get("bitrate_mbps", 40)), "bitrateList": _BR_LIST,
+            "rc": rc, "rcList": _RC_ITEMS,
+            "quality": int(s.get("quality", 20)), "qualityList": _Q_LIST,
             "encoder": enc,
-            "encList": [{"v": k, "label": ENCODERS[k]["label"]} for k in self._enc_items],
-            "preset": preset, "presetList": list(presets),
-            "backend": be, "backendList": _caption_zh_list(BACKENDS),
-            "position": pos, "positionList": _caption_zh_list(POSITIONS),
+            "encList": [{"v": k, "label": encoder_label(k)} for k in self._enc_items],
+            "preset": preset, "presetList": presets,
+            "backend": be, "backendList": _BE_ITEMS,
+            "position": pos, "positionList": _POS_ITEMS,
             "posX": int(s.get("pos_x", 0) or 0), "posY": int(s.get("pos_y", 0) or 0),
             "drawMouse": bool(s.get("draw_mouse", True)),
             "touch": bool(s.get("touch", True)),
@@ -324,16 +340,13 @@ class Core(object):
             "autoStreamWait": int(s.get("auto_stream_wait", 60) or 0),
             "autostart": bool(s.get("autostart", False)),
             "closeAction": str(s.get("close_action", "ask") or "ask"),
-            "vddOffMode": off, "vddOffModeList": _caption_zh_list(OFF_MODES),
+            "vddOffMode": off, "vddOffModeList": _OFF_ITEMS,
             "theme": str(s.get("theme", "auto") or "auto"),
             "language": str(s.get("language", "auto") or "auto"),
             "notify": notify,
-            "checkUpdates": bool(s.get("check_updates", True)),
-            "checkPrerelease": bool(s.get("check_prerelease", False)),
         }
 
     def _set_field(self, key, value):
-        """One form field, however the page spells it."""
         s = self.settings
         try:
             if key == "res":
@@ -349,24 +362,21 @@ class Core(object):
                     raise ValueError("size out of range")
                 s["width" if key == "w" else "height"] = n
                 s["custom_res"] = "1"
-            elif key in ("hz", "fps", "bitrate", "quality", "posX", "posY",
-                         "autoStreamWait"):
+            elif key in ("hz", "fps", "bitrate", "quality", "posX", "posY", "autoStreamWait"):
                 name = {"bitrate": "bitrate_mbps", "posX": "pos_x", "posY": "pos_y",
                         "autoStreamWait": "auto_stream_wait"}.get(key, key)
                 s[name] = int(value)
             elif key == "encoder":
                 s["encoder"] = str(value)
-                presets = X264_PRESETS if value == "libx264" else NVENC_PRESETS
+                presets = X264_PRESETS if value in _CPU_PRESET_ENCODERS else NVENC_PRESETS
                 if s.get("preset") not in presets:
-                    s["preset"] = "veryfast" if value == "libx264" else "p4"
+                    s["preset"] = "veryfast" if value in _CPU_PRESET_ENCODERS else "p4"
             elif key in ("rc", "preset", "backend", "position", "mode", "theme",
                          "language", "closeAction", "vddOffMode"):
                 name = {"rc": "rate_control", "closeAction": "close_action",
                         "vddOffMode": "vdd_off_mode"}.get(key, key)
                 s[name] = str(value)
             elif key == "notify":
-                # The page sends either the whole switchboard or just the
-                # master flag; both must end up in the same three pieces.
                 if isinstance(value, dict):
                     if "master" in value:
                         s["notify"] = bool(value["master"])
@@ -376,22 +386,24 @@ class Core(object):
                 else:
                     s["notify"] = bool(value)
             elif key in ("drawMouse", "touch", "matchPhone", "reinstallApk",
-                         "autoStream", "autostart", "checkUpdates", "checkPrerelease"):
+                         "autoStream", "autostart"):
                 name = {"drawMouse": "draw_mouse", "matchPhone": "match_phone",
-                        "reinstallApk": "reinstall_apk", "autoStream": "auto_stream",
-                        "checkUpdates": "check_updates",
-                        "checkPrerelease": "check_prerelease"}.get(key, key)
+                        "reinstallApk": "reinstall_apk", "autoStream": "auto_stream"}.get(key, key)
                 s[name] = bool(value)
             else:
                 return False
         except (TypeError, ValueError):
             return False
+
         if key == "autostart" and not s.get("autostart", False) and s.get("auto_stream", False):
             s["auto_stream"] = False
             self.log("取消了开机自动启动，「开机后自动开始投屏」也一并取消。")
+        if key == "touch" and self.session is not None and self.session.running:
+            # Apply touch toggle immediately to a live stream without restarting video.
+            self.session.set_touch(bool(s["touch"]))
         self._save()
         if key in ("autostart", "autoStream", "closeAction"):
-            self._sync_autostart()
+            threading.Thread(target=self._sync_autostart, name="dx-autostart", daemon=True).start()
         return True
 
     def _save(self):
@@ -401,14 +413,13 @@ class Core(object):
             self.log("保存设置失败: %s" % e, "err")
 
     def apply_to_cfg(self):
-        """Push the form into session.cfg -- the 1.8.1 match_phone lesson."""
         s = self.settings
         cfg = self.session.cfg
         cfg["width"] = int(s.get("width", 1920))
         cfg["height"] = int(s.get("height", 1080))
         cfg["hz"] = int(s.get("hz", 60))
         cfg["fps"] = int(s.get("fps", 60))
-        cfg["bitrate_mbps"] = int(s.get("bitrate_mbps", 40))
+        cfg["bitrate_mbps"] = max(4, int(s.get("bitrate_mbps", 40))) if s.get("mode", "extend") == "extend" else int(s.get("bitrate_mbps", 40))
         cfg["rate_control"] = str(s.get("rate_control", "vbr") or "vbr")
         cfg["quality"] = int(s.get("quality", 20) or 20)
         cfg["encoder"] = str(s.get("encoder", "h264_nvenc"))
@@ -426,20 +437,16 @@ class Core(object):
         cfg["tray_on_close"] = bool(s.get("close_action", "ask") != "quit")
         cfg["autostart"] = bool(s.get("autostart", False))
         cfg["vdd_off_mode"] = str(s.get("vdd_off_mode", "deep") or "deep")
-        if cfg["mode"] == "extend":
-            cfg["bitrate_mbps"] = max(cfg["bitrate_mbps"], 4)
-        self._sync_autostart()
 
-    # -------------------------------------------------------------- status line
+    # -------------------------------------------------------------- status
     def _tick_loop(self):
         tick = 0
         while not self._closing:
             try:
                 self._refresh_status()
                 tick += 1
-                if tick == 6:                       # ~3 s in: the page has painted
-                    self.auto_check_update()
-                if tick % 8 == 0:                   # every ~4 s: cable plugged in
+                # Skip spawning `adb devices` every 4 s while streaming (session monitors link).
+                if tick % 8 == 0 and not self.streaming:
                     self._refresh_device()
             except Exception:
                 pass
@@ -449,7 +456,7 @@ class Core(object):
         s = self.session
         if s is None:
             return
-        if getattr(s, "fatal", None):
+        if s.fatal:
             self.dot, self.note = "red", s.fatal
             self._clear_metrics()
             return
@@ -459,24 +466,23 @@ class Core(object):
             self._clear_metrics()
             return
         if s.running and s.server:
-            st = s.stats
+            st_d = s.stats
             linked = bool(s.server.connected)
             self.dot = "green" if linked else "idle"
-            self.note = "" if linked else i18n.t("等待手机连接…", "waiting for the phone...")
-            self.metrics["cap"] = "%.0f" % st.get("fps", 0.0)
-            self.metrics["send"] = "%.1f" % st.get("mbps", 0.0)
-            cs = getattr(s.server, "client_stats", None)
-            age = time.time() - (getattr(s.server, "client_stats_at", 0.0) or 0.0)
-            if cs and age < 6.0:
-                self.metrics["phone"] = "%d" % cs.get("shown_fps", 0)
-                self.metrics["lat"] = "%d" % cs.get("latency_ms", 0)
-            else:
-                self.metrics["phone"] = "-"
-                self.metrics["lat"] = "-"
-            try:
-                self.display = s.target or self.display
-            except Exception:
-                pass
+            if linked and self.dot == "green":
+                self.note = ""
+            elif not linked and not self.note:
+                self.note = i18n.t("等待手机连接…", "waiting for the phone...")
+            cs = s.server.client_stats
+            age = time.monotonic() - (s.server.client_stats_at or 0.0)
+            self.metrics = {
+                "cap": "%.0f" % st_d.get("fps", 0.0),
+                "send": "%.1f" % st_d.get("mbps", 0.0),
+                "phone": "%d" % cs.get("shown_fps", 0) if (cs and age < 6.0) else "-",
+                "lat": "%d" % cs.get("latency_ms", 0) if (cs and age < 6.0) else "-",
+            }
+            if s.target:
+                self.display = s.target
         else:
             self.dot = "idle"
             self._clear_metrics()
@@ -490,11 +496,9 @@ class Core(object):
         rc = str(s.get("rate_control", "vbr") or "vbr").upper()
         if rc.startswith("VBR"):
             rc = "VBR"
-        return "%s · %s · %dx%d@%d" % (enc, rc, int(s.get("width", 1920)),
-                                       int(s.get("height", 1080)),
-                                       int(s.get("hz", 60)))
+        return "%s · %s · %dx%d@%d" % (
+            enc, rc, int(s.get("width", 1920)), int(s.get("height", 1080)), int(s.get("hz", 60)))
 
-    # ------------------------------------------------------------- identity
     @property
     def app_root(self):
         return HOST
@@ -507,11 +511,27 @@ class Core(object):
     def version(self):
         return APP_VERSION
 
-    # ---------------------------------------------------------- device actions
+    # ---------------------------------------------------------- actions
+    def _run_exclusive(self, name, fn, stat=None):
+        with self._op_lock:
+            if self.busy:
+                return False
+            self.busy = True
+            if stat is not None:
+                self.stat = stat
+
+        def _wrap():
+            try:
+                fn()
+            finally:
+                with self._op_lock:
+                    self.busy = False
+
+        threading.Thread(target=_wrap, name=name, daemon=True).start()
+        return True
+
     def install_driver(self):
-        self.busy = True
-        threading.Thread(target=self._install_driver_work, name="dx-driver",
-                         daemon=True).start()
+        self._run_exclusive("dx-driver", self._install_driver_work)
 
     def _install_driver_work(self):
         import vdd as vd
@@ -525,18 +545,14 @@ class Core(object):
                 r = vd.install(log=self.log)
             ok, out = self._ok2(r)
             if not ok:
-                self.log("驱动操作没有成功：%s" % (out or "").strip().splitlines()[:1], "err")
+                self.log("驱动操作没有成功：%s" % _first_line(out), "err")
             self.driver = vd.status() or self.driver
             self.refresh_env()
         except Exception as e:
             self.log("驱动操作出错: %s" % e, "err")
-        finally:
-            self.busy = False
 
     def uninstall_driver(self):
-        self.busy = True
-        threading.Thread(target=self._uninstall_driver_work, name="dx-uninst",
-                         daemon=True).start()
+        self._run_exclusive("dx-uninst", self._uninstall_driver_work)
 
     def _uninstall_driver_work(self):
         import vdd as vd
@@ -544,24 +560,20 @@ class Core(object):
             self.log("正在卸载虚拟显示器驱动（会弹一次 UAC，请点“是”）…")
             ok, out = self._ok2(vd.uninstall(log=self.log))
             if not ok:
-                self.log("卸载没有成功：%s" % (out or "").strip().splitlines()[:1], "err")
+                self.log("卸载没有成功：%s" % _first_line(out), "err")
             self.driver = vd.status() or self.driver
             self.refresh_env()
         except Exception as e:
             self.log("卸载出错: %s" % e, "err")
-        finally:
-            self.busy = False
 
     @staticmethod
     def _ok2(r):
-        """vdd 的函数有的返回 (ok, text)，有的只返回 bool。"""
         if isinstance(r, tuple):
             return bool(r[0]), (r[1] if len(r) > 1 else "")
         return bool(r), ""
 
     def diagnose(self):
-        threading.Thread(target=self._diagnose_work, name="dx-diag",
-                         daemon=True).start()
+        threading.Thread(target=self._diagnose_work, name="dx-diag", daemon=True).start()
 
     def _diagnose_work(self):
         import adb
@@ -569,35 +581,33 @@ class Core(object):
         devs = []
         a = None
         try:
-            a = adb.Adb()
+            a = self._get_adb()
             self.log("  adb %s" % a.version())
             devs = a.devices()
         except Exception as e:
             self.log("  adb 不可用：%s" % e, "err")
         for d in devs:
             self.log("  手机：%s" % d["label"])
-        for d in devs:
-            if d["state"] != "device":
-                continue
-            try:
-                info = adb.phone_info(a, d["serial"])
-                self.log("    %s" % adb.describe_phone(info, d["serial"]))
-            except Exception:
-                pass
+            if d["state"] == "device":
+                try:
+                    info = adb.phone_info(a, d["serial"])
+                    self.log("    %s" % adb.describe_phone(info, d["serial"]))
+                except Exception:
+                    pass
+        # Single PowerShell call covers USB mode, Device Manager errors, HDC, and ports.
+        diag = adb.diagnose_host()
         if not devs:
             self.log("  没有检测到手机", "err")
             raw = getattr(a, "last_devices_out", "") if a is not None else ""
             for line in [l.strip() for l in raw.splitlines()[1:] if l.strip()]:
                 self.log("    " + line)
-            h = adb.usb_mode_hint(devs)
-            if h:
-                self.log("  " + h)
-            for status, _cls, name in adb.android_problem_devices():
+            if diag["usb_hint"]:
+                self.log("  " + diag["usb_hint"])
+            for status, _cls, name in diag["problems"]:
                 self.log("  设备管理器：%s（%s）" % (name, status))
-        hdc = adb.hdc_conflict()
-        if hdc:
-            self.log("  " + hdc, "err")
-        busy = adb.port_listeners()
+        if diag["hdc"]:
+            self.log("  " + diag["hdc"], "err")
+        busy = diag["ports"]
         for port in adb.PORTS:
             who = busy.get(port)
             if who is None:
@@ -609,14 +619,7 @@ class Core(object):
         self.log("—— 诊断结束 ——")
 
     def cursor_check(self):
-        """The one cursor thing the user starts by hand.
-
-        A stream learns the cursors silently and writes no file; this button
-        is for when something still looks wrong: it dumps every system
-        cursor, before and after the fixer, into a zip that can be mailed.
-        """
-        threading.Thread(target=self._cursor_check_work, name="dx-cur",
-                         daemon=True).start()
+        threading.Thread(target=self._cursor_check_work, name="dx-cur", daemon=True).start()
 
     def _cursor_check_work(self):
         try:
@@ -625,13 +628,10 @@ class Core(object):
             self.log("  正在读取这台机器上的系统光标（不会换掉你正在用的光标）…")
             with self._lock:
                 recent = list(self.log_lines[-400:])
-            text = "\n".join("[%s] %s" % (l["t"], l["m"]) for l in recent)
             extra = {
-                "log": text,
-                "streaming": "yes" if (self.session is not None
-                              and getattr(self.session, "running", False)) else "no",
-                "note": "本报告由「光标绘制检测」按钮生成；只读取系统光标位图，"
-                        "不会改动系统设置。",
+                "log": "\n".join("[%s] %s" % (l["t"], l["m"]) for l in recent),
+                "streaming": "yes" if (self.session and self.session.running) else "no",
+                "note": "本报告由「光标绘制检测」按钮生成；只读取系统光标位图，不会改动系统设置。",
             }
             path = cursor_learn.report(log=self.log, extra=extra)
             if not path:
@@ -647,15 +647,13 @@ class Core(object):
             self.log("光标绘制检测出错: %s" % e, "err")
 
     def linkspeed(self):
-        threading.Thread(target=self._linkspeed_work, name="dx-link",
-                         daemon=True).start()
+        threading.Thread(target=self._linkspeed_work, name="dx-link", daemon=True).start()
 
     def _linkspeed_work(self):
         import linkspeed
-        from adb import Adb
         try:
-            adb = Adb()
-            rows = [r for r in adb.devices() if r["state"] == "device"]
+            a = self._get_adb()
+            rows = [r for r in a.devices() if r["state"] == "device"]
             if not rows:
                 self.log("没有可用的安卓设备，先插好数据线", "err")
                 return
@@ -663,14 +661,13 @@ class Core(object):
                 self.log("投屏正在进行，测速结果会偏低，建议先停止投屏再测。", "err")
             serial = rows[0]["serial"]
             self.log("正在测量 %s 的 USB 链路（约 6 秒）…" % serial)
-            r = linkspeed.measure(adb, serial, log=self.log)
+            r = linkspeed.measure(a, serial, log=self.log)
             if r.get("error"):
                 self.log("链路测速失败: %s" % r["error"], "err")
                 return
             v = linkspeed.verdict(r["mbps"])
             cap = max(2, int(r["mbps"] * 0.75))
-            self.log("链路 %.1f Mbps（%s）→ 建议码率上限不超过 %d Mbps"
-                     % (r["mbps"], v, cap), "ok")
+            self.log("链路 %.1f Mbps（%s）→ 建议码率上限不超过 %d Mbps" % (r["mbps"], v, cap), "ok")
             if int(self.settings.get("bitrate_mbps", 40) or 40) > cap:
                 self.settings["bitrate_mbps"] = cap
                 self._save()
@@ -679,176 +676,16 @@ class Core(object):
             self.log("测速出错: %s" % e, "err")
 
     def test_notify(self):
-        try:
-            import notify as nf
-            self.log("发一条测试通知…")
-            nf.toast(APP_NAME, i18n.t("这是一条测试通知。看到它就说明通知能正常工作。",
-                                      "This is a test notification."), log=self.log)
-        except Exception as e:
-            self.log("通知发送失败: %s" % e, "err")
-
-    def check_update(self, manual=True):
-        """Ask GitHub.  manual=True is the button; False is the start-up check."""
-        if self._upd_busy:
-            if manual:
-                self.log("上一次检查还没结束，稍等一下。")
-            return False
-        self._upd_busy = True
-        threading.Thread(target=self._check_update_work, args=(bool(manual),),
-                         name="dx-upd", daemon=True).start()
-        return True
-
-    def auto_check_update(self):
-        """The check that used to run 2.5 s after the Tk window appeared.
-
-        Once per run, only with the setting on and the terms already behind us:
-        the first start, with a privacy dialog on screen, is not the moment to
-        also throw a version window at someone.
-        """
-        if self._upd_auto or self._closing:
-            return
-        self._upd_auto = True
-        if not bool(self.settings.get("check_updates", True)):
-            return
-        try:
-            import privacy as pv
-            if pv.needs_accept(self.settings):
-                return
-        except Exception:
-            pass
-        self.check_update(manual=False)
-
-    def _check_update_work(self, manual):
-        import update as upd
-        pre = bool(self.settings.get("check_prerelease", False))
-        self.log("正在向 GitHub 查询最新版本%s…" % ("（含测试版）" if pre else ""))
-        try:
-            r = upd.check(prerelease=pre)
-        except Exception as e:
-            r = {"ok": False, "error": "%s: %s" % (type(e).__name__, e)}
-        self._upd_busy = False
-        if not r.get("ok"):
-            err = str(r.get("error") or "").replace("\n", " ")
-            self.log("检查更新失败：%s" % err, "err")
-            if manual:
-                self.upd_msg = {
-                    "kind": "error", "at": time.time(),
-                    "text": "查询 GitHub 失败：%s\n\n（离线或被墙都不影响正常使用，"
-                            "可以手动打开：%s）" % (err, RELEASES_URL)}
-            return
-        if not r.get("newer"):
-            self.log("已是最新版本 v%s。" % APP_VERSION, "ok")
-            if manual:
-                self.upd_msg = {"kind": "latest", "at": time.time(),
-                                "text": "已经是最新版本 v%s。" % APP_VERSION}
-            return
-        tag = i18n.t("（测试版）", " (beta)") if r.get("pre") else ""
-        self.log("发现新版本 v%s%s（当前 v%s）：%s"
-                 % (r["latest"], tag, APP_VERSION, r["url"]), "ok")
-        info = {"latest": r["latest"], "url": r["url"], "pre": bool(r.get("pre")),
-                "notes": r.get("notes") or "", "setup": r.get("setup") or None}
-        if manual:
-            self.update_info = info
-            return
-        # The start-up check: the balloon always, the window only when nothing
-        # is streaming -- a box appearing over a live stream is the one
-        # interruption that actually costs something.
-        self._update_notify(r, tag)
-        key = str(r["latest"]) + tag
-        if self.streaming:
-            return
-        if str(self.settings.get("update_offered", "") or "") == key:
-            return
-        self.settings["update_offered"] = key
-        self._save()
-        self.update_info = info
-
-    def _update_notify(self, r, tag):
-        if not self.settings.get("notify", True):
-            return
-        if not self.settings.get("notify_update", True):
-            return
-        try:
-            import notify as nf
-            nf.toast(i18n.t("DroidExtend v%s 可以用了", "DroidExtend v%s is ready")
-                     % (r["latest"] + tag),
-                     i18n.t("你现在是 v%s。「检查更新」可以现在就装。",
-                            "You are on v%s. Check for updates installs it now.")
-                     % APP_VERSION, log=self.log)
-        except Exception:
-            pass
-
-    def install_update(self):
-        """Download the installer the check found, verify it, then hand over."""
-        info = self.update_info or {}
-        setup = info.get("setup") or {}
-        if self._upd_dl_busy:
-            return False
-        if not info.get("latest"):
-            self.log("还没检查到可用的新版本。", "err")
-            return False
-        if not setup.get("url"):
-            self.log("这一版没有附带安装包，只能打开下载页面。", "err")
+        def _work():
             try:
-                os.startfile(info.get("url") or RELEASES_URL)
-            except Exception:
-                pass
-            return False
-        self._upd_dl_busy = True
-        self.upd = {"state": "downloading", "done": 0,
-                    "total": int(setup.get("size") or 0), "error": ""}
-        threading.Thread(target=self._install_update_work, args=(info, setup),
-                         name="dx-dl", daemon=True).start()
-        return True
-
-    def _install_update_work(self, info, setup):
-        import update as upd
-        name = setup.get("name") or ("DroidExtend-Setup-%s.exe" % info.get("latest"))
-        total = int(setup.get("size") or 0)
-        try:
-            where = upd.update_dir(str(self.settings.get("update_dir", "") or ""))
-            dest = os.path.join(where, name)
-            self.log("开始下载 %s（%d 字节）→ %s" % (name, total, where))
-
-            def prog(done, tot):
-                self.upd = {"state": "downloading", "done": int(done or 0),
-                            "total": int(tot or total or 0), "error": ""}
-
-            res = upd.download(setup["url"], dest, sha256=setup.get("sha256", ""),
-                               size=total, on_progress=prog)
-            if not res.get("ok"):
-                raise RuntimeError(str(res.get("error") or "").replace("\n", " "))
-            self.log("下载完成并通过校验：%s（sha256 %s）"
-                     % (res["path"], res["sha256"]), "ok")
-            self.upd = {"state": "installing", "done": total, "total": total,
-                        "error": ""}
-            ok, err, script = upd.run_installer(
-                res["path"],
-                install_dir=(os.path.dirname(HOST)
-                             if getattr(sys, "frozen", False) else ""),
-                delete_installer=True,
-                work_dir=str(self.settings.get("update_dir", "") or ""))
-            if not ok:
-                raise RuntimeError(str(err or "安装程序没能启动"))
-            self.log("即将退出，由 %s 安装新版本并重新启动。" % script, "ok")
-            try:
-                self.session.skip_vdd_off = True
-            except Exception:
-                pass
-            self._upd_dl_busy = False
-            self.upd = {"state": "quitting", "done": total, "total": total,
-                        "error": ""}
-            cb = self.on_quit
-            if cb is not None:
-                try:
-                    cb()
-                except Exception:
-                    pass
-        except Exception as e:
-            msg = str(e).replace("\n", " ")
-            self._upd_dl_busy = False
-            self.upd = {"state": "error", "done": 0, "total": 0, "error": msg}
-            self.log("更新没有继续下去：%s" % msg, "err")
+                import notify as nf
+                self.log("发一条测试通知…")
+                nf.toast(APP_NAME, i18n.t("这是一条测试通知。看到它就说明通知能正常工作。",
+                                          "This is a test notification."),
+                         balloon=self._tray_balloon, log=self.log)
+            except Exception as e:
+                self.log("通知发送失败: %s" % e, "err")
+        threading.Thread(target=_work, name="dx-toast", daemon=True).start()
 
     def save_log(self):
         try:
@@ -856,8 +693,10 @@ class Core(object):
             if not os.path.isdir(base):
                 base = os.path.expanduser("~")
             path = os.path.join(base, "DroidExtend-%s.log" % time.strftime("%Y%m%d-%H%M%S"))
+            with self._lock:
+                snapshot = list(self.log_lines)
             with open(path, "w", encoding="utf-8") as f:
-                for l in self.log_lines:
+                for l in snapshot:
                     f.write("[%s] %s\n" % (l["t"], l["m"]))
             self.log("日志已保存: %s" % path, "ok")
             return path
@@ -865,19 +704,18 @@ class Core(object):
             self.log("保存日志失败: %s" % e, "err")
             return ""
 
-    # ------------------------------------------------------------------ actions
-    # ------------------------------------------------------------ documents
     # ------------------------------------------- leftover screens and tools
     def cleanup_orphans(self):
-        threading.Thread(target=self._cleanup_orphans_work, name="dx-orphan",
-                         daemon=True).start()
+        self._run_exclusive("dx-orphan", self._cleanup_orphans_work)
 
     def _cleanup_orphans_work(self):
         try:
-            if self.session is not None and getattr(self.session, "running", False):
+            if self.session and self.session.running:
                 self.log("正在投屏，先停止再清理")
                 try:
                     self.session.stop()
+                    self.streaming = False
+                    self.stat = "stopped"
                 except Exception as e:
                     self.log("停止投屏失败: %s" % e)
             gone = wd.cleanup_orphans(log=self.log)
@@ -886,25 +724,23 @@ class Core(object):
             return
         if gone:
             self.log("已关闭 %d 块残留的虚拟屏：%s" % (len(gone), "、".join(gone)))
-            try:
-                self.session._display_applied = None
-            except Exception:
-                pass
+            self.session._display_applied = None
         else:
             self.log("没有需要清理的虚拟屏")
         self.refresh_env()
 
     def vdd_off(self):
-        threading.Thread(target=self._vdd_off_work, name="dx-vddoff",
-                         daemon=True).start()
+        self._run_exclusive("dx-vddoff", self._vdd_off_work)
 
     def _vdd_off_work(self):
         import vdd as vd
         try:
-            if self.session is not None and getattr(self.session, "running", False):
+            if self.session and self.session.running:
                 self.log("正在投屏，先停止再关闭")
                 try:
                     self.session.stop()
+                    self.streaming = False
+                    self.stat = "stopped"
                 except Exception as e:
                     self.log("停止投屏失败: %s" % e)
             stt = vd.status() or {}
@@ -913,21 +749,15 @@ class Core(object):
                 return
             ok, text = self._ok2(vd.set_enabled(False, log=self.log))
             if ok:
-                try:
-                    self.session._display_applied = None
-                except Exception:
-                    pass
-                self.log(i18n.t(
-                    "虚拟屏已彻底关闭：开机不会有这块屏，远程软件也看不到它",
-                    "The virtual display is switched off for real: it will not appear "
-                    "at boot and remote software will not see it"))
+                self.session._display_applied = None
+                self.log(i18n.t("虚拟屏已彻底关闭：开机不会有这块屏，远程软件也看不到它",
+                                "The virtual display is switched off for real"))
                 self.driver = vd.status() or self.driver
                 self.refresh_env()
                 return
-            self.log(i18n.t(
-                "彻底关闭没成功（%s），至少先把它移出桌面",
-                "Could not switch it off for real (%s); at least taking it off the "
-                "desktop") % (str(text)[:200] or i18n.t("未知原因", "unknown reason")))
+            self.log(i18n.t("彻底关闭没成功（%s），至少先把它移出桌面",
+                            "Could not switch it off (%s); taking it off the desktop")
+                     % (str(text)[:200] or i18n.t("未知原因", "unknown reason")))
             gone = wd.cleanup_orphans(log=self.log)
             if gone:
                 self.log("已关闭 %d 块残留的虚拟屏：%s" % (len(gone), "、".join(gone)))
@@ -936,8 +766,7 @@ class Core(object):
             self.log("关闭虚拟屏出错: %s" % e, "err")
 
     def install_usb_driver(self):
-        threading.Thread(target=self._install_usb_driver_work,
-                         name="dx-usbdrv", daemon=True).start()
+        threading.Thread(target=self._install_usb_driver_work, name="dx-usbdrv", daemon=True).start()
 
     def _install_usb_driver_work(self):
         import webbrowser
@@ -948,15 +777,13 @@ class Core(object):
                 self.log(msg)
                 return
             self.log(msg, "err")
-            self.log("  先试试这个：手机下拉通知栏，把「USB 用途」改成「传输文件 / MTP」，"
-                     "Windows 多半会自己把驱动装上。")
+            self.log("  先试试这个：手机下拉通知栏，把「USB 用途」改成「传输文件 / MTP」，Windows 多半会自己把驱动装上。")
             webbrowser.open(adb.DRIVER_URL)
         except Exception as e:
             self.log("安装 USB 驱动出错: %s" % e, "err")
 
     def install_apk(self):
-        threading.Thread(target=self._install_apk_work, name="dx-apk",
-                         daemon=True).start()
+        self._run_exclusive("dx-apk", self._install_apk_work)
 
     def _install_apk_work(self):
         try:
@@ -965,15 +792,14 @@ class Core(object):
             self.session.cfg["reinstall_apk"] = True
             self.session.find_device()
             self.session.prepare_device()
-            self.log("手机端 App 已就绪")
+            self.log("手机端 App 已就绪", "ok")
         except Exception as e:
             self.log("安装手机端 App 失败: %s" % e, "err")
         finally:
             self.refresh_env()
 
     def open_dir(self, which):
-        base = os.path.dirname(HOST)
-        d = base if which == "root" else paths_mod.data_dir()
+        d = ROOT if which == "root" else paths_mod.data_dir()
         try:
             os.makedirs(d, exist_ok=True)
             os.startfile(d)
@@ -982,10 +808,9 @@ class Core(object):
             self.log("打不开 %s：%s" % (d, e), "err")
             return False
 
-    # ------------------------------------------- 使用条款与隐私（2.4.2）
+    # ------------------------------------------- terms & autostream
     @property
     def terms_pending(self):
-        """True when this version's terms have not been accepted yet."""
         try:
             import privacy as pv
             return pv.needs_accept(self.settings)
@@ -993,7 +818,6 @@ class Core(object):
             return False
 
     def accept_terms(self):
-        """Record the acceptance, the way the Tk dialog used to."""
         try:
             import privacy as pv
             pv.accept(self.settings)
@@ -1004,14 +828,8 @@ class Core(object):
             self.log("记录条款同意失败: %s" % e, "err")
             return False
 
-    # ------------------------------------------- 开机后自动开始投屏（1.9.0）
     def auto_stream(self):
-        """被 --stream 拉起来时，先判断这一次该不该自动开始投屏。
-
-        真正的等待在 _auto_stream_work 里：开机那一刻 adb 服务、虚拟屏驱动、
-        手机都还在醒来的路上，试一次就报错没有任何意义。
-        """
-        if getattr(self, "_auto_begun", False):
+        if self._auto_begun:
             return
         self._auto_begun = True
         if not self.settings.get("auto_stream", False):
@@ -1019,7 +837,7 @@ class Core(object):
             return
         if self.terms_pending:
             self.log("开机自动投屏没有开始：还没看过并同意使用条款。", "err")
-            self._auto_notify("自动投屏没有开始", "先打开 DroidExtend 看一遍并同意使用条款。")
+            self._notify("fail", "自动投屏没有开始", "先打开 DroidExtend 看一遍并同意使用条款。")
             return
         wait = int(self.settings.get("auto_stream_wait", 60) or 0)
         self.log("开机自动投屏：开始等手机（%s）。"
@@ -1028,14 +846,13 @@ class Core(object):
                          name="dx-auto", daemon=True).start()
 
     def _auto_stream_work(self, wait):
-        """等手机：等到就开始，等不到就发一条系统通知。"""
-        t0 = time.time()
+        t0 = time.monotonic()
         last = ""
         while not self._closing and not self._auto_cancel.is_set():
-            if wait > 0 and time.time() - t0 >= wait:
+            if wait > 0 and time.monotonic() - t0 >= wait:
                 self.log("开机自动投屏：等了 %d 秒还没等到手机，这次算了。" % wait, "err")
-                self._auto_notify("自动投屏没有开始",
-                                  "等手机等了 %d 秒。连上数据线后点「开始投屏」。" % wait)
+                self._notify("fail", "自动投屏没有开始",
+                             "等手机等了 %d 秒。连上数据线后点「开始投屏」。" % wait)
                 return
             if self.busy or self.streaming:
                 self._auto_cancel.wait(0.5)
@@ -1054,19 +871,7 @@ class Core(object):
                 self.log("开机自动投屏：还在等 —— %s" % why)
             self._auto_cancel.wait(3.0)
 
-    def _auto_notify(self, title, body):
-        if not self.settings.get("notify", True):
-            return
-        if not self.settings.get("notify_fail", True):
-            return
-        try:
-            import notify as nf
-            nf.toast(title, body, log=self.log)
-        except Exception:
-            pass
-
     def _sync_autostart(self):
-        """Keep the registry task in step with the two ticks on the boot page."""
         s = self.settings
         try:
             import autostart as auto
@@ -1092,71 +897,53 @@ class Core(object):
         except Exception as e:
             self.log("设置开机自启动失败：%s" % e, "err")
 
+    # ------------------------------------------------------------ documents
     def privacy(self):
         import privacy as pv
-        out = []
-        for tag, text in pv._lines():
-            if tag == "h":
-                if out:
-                    out.append("")
-                out.append(text)
-                out.append("")
-            else:
-                out.append(text)
-        return {"title": i18n.t("隐私政策与使用条款", "Privacy and terms"),
-                "body": "\n".join(out),
-                "links": [[i18n.t("项目主页", "Project home"), REPO_URL],
-                          [i18n.t("反馈问题", "Report a problem"), ISSUES_URL]]}
+        return {
+            "title": pv.title(),
+            "body": pv.body(),
+            "links": [[i18n.t("项目主页", "Project home"), REPO_URL],
+                      [i18n.t("反馈问题", "Report a problem"), ISSUES_URL]],
+        }
 
     def doc(self, which):
-        """Long text the page shows in its own reader: manual, changelog, ...
-
-        The Tk window opened a separate Toplevel with a Text widget for each of
-        these.  The page needs the same words, so it asks for them by name and
-        draws them itself.
-        """
         which = str(which or "").strip().lower()
         if which == "manual":
-            return {"title": i18n.t("使用说明", "Manual"),
-                    "body": mn.text(),
+            return {"title": i18n.t("使用说明", "Manual"), "body": mn.text(),
                     "links": [[i18n.t("项目主页", "Project home"), REPO_URL],
                               [i18n.t("反馈问题", "Report a problem"), ISSUES_URL]]}
         if which == "changelog":
-            return {"title": i18n.t("更新日志", "Changelog"),
-                    "body": cl.all_text(), "links": []}
+            return {"title": i18n.t("更新日志", "Changelog"), "body": cl.all_text(), "links": []}
         if which == "about":
             return {"title": i18n.t("关于 %s", "About %s") % APP_NAME,
                     "body": self._about_text(), "links": []}
         if which == "license":
-            p = os.path.join(HOST, LICENSES)
-            if os.path.isfile(p):
-                try:
-                    with open(p, "r", encoding="utf-8", errors="replace") as f:
-                        body = f.read()
-                except Exception as e:
-                    body = str(e)
-                return {"title": i18n.t("第三方组件许可", "Third-party licences"),
-                        "body": body, "links": []}
+            for base in (ROOT, HOST):
+                p = os.path.join(base, LICENSES)
+                if os.path.isfile(p):
+                    try:
+                        with open(p, "r", encoding="utf-8", errors="replace") as f:
+                            body = f.read()
+                    except Exception as e:
+                        body = str(e)
+                    return {"title": i18n.t("第三方组件许可", "Third-party licences"),
+                            "body": body, "links": []}
             return {"title": i18n.t("第三方组件许可", "Third-party licences"),
-                    "body": i18n.t(
-                        "没有找到 %s。\n\n它随安装包一起分发，来源见：\n%s",
-                        "%s was not found.\n\nIt ships with the installer; "
-                        "sources are at:\n%s") % (LICENSES, REPO_URL),
+                    "body": i18n.t("没有找到 %s。\n\n它随安装包一起分发，来源见：\n%s",
+                                   "%s was not found.\n\nSources: %s") % (LICENSES, REPO_URL),
                     "links": [[i18n.t("项目主页", "Project home"), REPO_URL]]}
         return {"title": "", "body": "", "links": []}
 
     def _about_text(self):
-        """What the Tk build put in its modal About box, as plain text."""
         lines = [
             "%s — %s" % (APP_NAME, app_title()),
             i18n.t("版本 v%s  (%s)", "Version v%s  (%s)") % (APP_VERSION, APP_DATE),
             "",
             i18n.t("用一根 USB 数据线，把安卓手机/平板变成 Windows 的第二块显示器。",
-                   "Turns an Android phone or tablet into a second monitor for "
-                   "Windows, over a single USB cable."),
+                   "Turns an Android phone or tablet into a second monitor for Windows over USB."),
             i18n.t("真扩展桌面，不是投屏镜像；支持触摸反控。",
-                   "A real extended desktop, not a mirror; touch is passed back "
-                   "to the PC."),
+                   "A real extended desktop, not a mirror; touch is passed back to the PC."),
             "",
             i18n.t("代码作者：%s", "Code by: %s") % AUTHOR,
             i18n.t("项目所有者：%s", "Project owner: %s") % OWNER,
@@ -1168,139 +955,100 @@ class Core(object):
         ]
         for comp, lic, src in credits():
             lines.append(i18n.t("· %s（%s）  %s", "- %s (%s)  %s") % (comp, lic, src))
-        lines += ["",
-                  i18n.t("完整许可与出处见「第三方组件许可」（程序目录下的《%s》）。",
-                         "Full licences and sources: the file %s in the program "
-                         "folder.") % LICENSES]
+        lines += ["", i18n.t("完整许可与出处见程序目录下的《%s》。",
+                             "Full licences: %s in the program folder.") % LICENSES]
         return "\n".join(lines)
 
-    # ------------------------------------------------------- leaving and coming back
+    # ------------------------------------------------------- lifecycle
     def _check_last_run(self):
-        """Look for the mark an unclean exit leaves behind.
-
-        Windows runs no shutdown code for a program whose machine is restarted,
-        so a reboot with the program still open leaves the virtual screen
-        attached to the desktop and the driver enabled.  The next start finds
-        that mark and tidies up before anything touches a display -- which is
-        the "capture fails after a reboot" report.
-        """
-        dirty = False
         try:
             dirty = os.path.isfile(self._run_marker)
-        except Exception:
-            dirty = False
-        try:
-            with open(self._run_marker, "w", encoding="utf-8") as f:
-                f.write("%d %s\n" % (os.getpid(),
-                                     time.strftime("%Y-%m-%d %H:%M:%S")))
-        except Exception as e:
-            self.log("写运行标记失败: %s" % e)
-        if not dirty:
-            self._lastrun_done.set()
-            return
-        self.log("上次没有正常退出（重启、崩溃，或者被任务管理器结束了），先收拾残留。")
-        try:
-            import vdd as vd
-            stt = vd.status() or {}
-            if stt.get("enabled") and not vd.find_vdd_adapter():
-                self.log("虚拟显示器驱动还开着，系统里却找不到它的屏，重启一次设备节点。")
-                vd.restart_device(log=self.log)
-        except Exception as e:
-            self.log("重启虚拟显示器设备节点失败: %s" % e, "err")
-        # 2.4.8 -- and then the part issue #6 is about.  Windows remembers a
-        # topology and puts the virtual screen back on the desktop, at the same
-        # place, as soon as the driver starts, so a machine switched off without
-        # quitting first comes back in "extend" mode onto a screen nothing is
-        # streaming to.  Disconnecting it is what ends that; disabling the node
-        # is what stops it from happening again at the next boot.  Both steps
-        # live in repair, because the shutdown hook does the same with two
-        # seconds to spend instead of as many as it likes.
-        try:
-            import repair
-            repair.release_display(disable_node=True, log=self.log)
-        except Exception as e:
-            self.log("收拾上次留下的虚拟屏失败: %s" % e, "err")
-        try:
+            try:
+                with open(self._run_marker, "w", encoding="utf-8") as f:
+                    f.write("%d %s\n" % (os.getpid(), time.strftime("%Y-%m-%d %H:%M:%S")))
+            except Exception as e:
+                self.log("写运行标记失败: %s" % e)
+            if not dirty:
+                return
+            self.log("上次没有正常退出（重启、崩溃或强制结束），先收拾残留。")
+            try:
+                import vdd as vd
+                if vd.device_enabled() is True and not vd.find_vdd_adapter():
+                    self.log("虚拟显示器驱动还开着，系统里却找不到它的屏，重启一次设备节点。")
+                    vd.restart_device(log=self.log)
+            except Exception as e:
+                self.log("重启虚拟显示器设备节点失败: %s" % e, "err")
+            try:
+                import repair
+                repair.release_display(disable_node=True, log=self.log)
+            except Exception as e:
+                self.log("收拾上次留下的虚拟屏失败: %s" % e, "err")
             self.session._display_applied = None
             self.session._display_used = False
-        except Exception:
-            pass
-        self.log("残留收拾完了。", "ok")
-        self._lastrun_done.set()
+            self.log("残留收拾完了。", "ok")
+        finally:
+            self._lastrun_done.set()
 
     def prepare_power_off(self):
-        """Windows is going down: let go of the virtual screen first.
-
-        Called from the window procedure on the shutdown path, so it has to be
-        quick and must never raise.  The steps and the reasons behind them live
-        in repair.release_display(); the fast flag is what keeps them inside the
-        couple of seconds Windows allows before it stops waiting.
-        """
         try:
             import repair
-            ok, _notes = repair.release_display(disable_node=True, fast=True,
-                                                log=self.log)
+            ok, _notes = repair.release_display(disable_node=True, fast=True, log=self.log)
             if ok:
                 self.log("关机前已经把虚拟屏摘下来、设备节点也禁用了。", "ok")
-                # Nothing is left to tidy up, so the next start must not think
-                # it is recovering from a crash.
                 try:
                     os.remove(self._run_marker)
-                except Exception:
+                except OSError:
                     pass
         except Exception as e:
-            try:
-                self.log("关机前收拾虚拟屏失败: %s" % e, "err")
-            except Exception:
-                pass
+            self.log("关机前收拾虚拟屏失败: %s" % e, "err")
 
     def shutdown(self):
-        """Everything that has to happen before the process disappears."""
         self._closing = True
-        live = False
-        try:
-            live = bool(self.streaming or self.busy
-                        or getattr(self.session, "running", False))
-        except Exception:
-            live = False
+        self._auto_cancel.set()
+        with self._lock:
+            ev = self._ask_ev
+            if ev is not None:
+                ev.set()
+
+        live = bool(self.streaming or self.busy or self.session.running)
         try:
             self.session.shutdown()
             if live:
                 self.log("已停流，把虚拟屏从桌面摘下来了")
         except Exception as e:
             self.log("退出时结束会话失败: %s" % e, "err")
-        # Session.shutdown() only goes as far as disabling the device node when
-        # it believed a stream was up.  After a stop-and-start it can be wrong
-        # about that, so check the driver itself rather than trusting it -- this
-        # is the "quitting no longer disables the node" report.
+
         try:
             mode = str(self.session.cfg.get("vdd_off_mode", "deep") or "deep")
             if mode == "deep" and (live or self._did_stream):
                 import vdd as vd
-                stt = vd.status() or {}
-                if stt.get("enabled"):
+                if vd.device_enabled() is True:
                     self.log("退出前把虚拟显示器设备节点禁用了。")
                     self._ok2(vd.set_enabled(False, log=self.log))
-                    self.driver = vd.status() or self.driver
         except Exception as e:
             self.log("禁用虚拟显示器设备节点失败: %s" % e, "err")
+
         try:
-            a = getattr(self.session, "adb", None)
+            a = self.session.adb or self._adb
             if a is not None:
-                a.reverse_remove_all(None)
+                if self.session.serial:
+                    a.reverse_remove(self.session.serial, HOST_PORT)
+                    a.reverse_remove(self.session.serial, INPUT_PORT)
                 a.kill_server()
                 self.session.adb = None
+                self._adb = None
                 self.log("已撤掉 adb 端口转发并关掉 adb 服务。")
         except Exception as e:
             self.log("清理 adb 时出错: %s" % e, "err")
+
         try:
             os.remove(self._run_marker)
-        except Exception:
+        except OSError:
             pass
         self.log("收尾完成，退出。", "ok")
+        applog.close()
 
     def reset_settings(self):
-        """Every field back to its default, and the saved file deleted."""
         try:
             p = st.path()
             if os.path.exists(p):
@@ -1309,6 +1057,7 @@ class Core(object):
             self.log("删除设置文件失败: %s" % e, "err")
         self.settings = st.load()
         self._save()
+        threading.Thread(target=self._sync_autostart, name="dx-autostart", daemon=True).start()
         self.refresh_env()
         self.log("设置已重置为默认值。", "ok")
         return True
@@ -1317,14 +1066,10 @@ class Core(object):
         self._auto_cancel.set()
         self.apply_to_cfg()
         self._save()
-        self.busy = True
-        self.stat = "connecting"
-        threading.Thread(target=self._start_work, name="dx-start", daemon=True).start()
+        self._run_exclusive("dx-start", self._start_work, stat="connecting")
 
     def _start_work(self):
         try:
-            # A start that races the last-run cleanup would fight it for the
-            # same virtual display.
             self._lastrun_done.wait(20)
             self.log("连接手机…")
             self.session.find_device()
@@ -1342,11 +1087,15 @@ class Core(object):
             self.streaming = False
             self.log("开始失败: %s" % e, "err")
             self.log(traceback.format_exc().strip().splitlines()[-1], "err")
-        finally:
-            self.busy = False
 
     def stop(self):
         self._auto_cancel.set()
+        with self._lock:
+            ev = self._ask_ev
+            if ev is not None:
+                ev.set()
+        if self.stat == "stopping":
+            return
         self.busy = True
         self.stat = "stopping"
         threading.Thread(target=self._stop_work, name="dx-stop", daemon=True).start()
@@ -1360,10 +1109,10 @@ class Core(object):
         finally:
             self.streaming = False
             self.stat = "stopped"
-            self.busy = False
+            with self._op_lock:
+                self.busy = False
 
     def snapshot(self):
-        s = self.settings
         stat_text = {
             "ready": i18n.t("就绪", "Ready"),
             "connecting": i18n.t("连接手机…", "Connecting..."),
@@ -1389,9 +1138,6 @@ class Core(object):
             "version": APP_VERSION,
             "date": APP_DATE,
             "seq": self.log_seq,
-            "update": self.update_info,
-            "upd": dict(self.upd) if self.upd else None,
-            "updMsg": self.upd_msg,
             "terms": self.terms_pending,
             "ask": self._ask_rec,
         }

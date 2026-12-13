@@ -1,0 +1,41 @@
+# Fast Anything configuration for DroidExtend host hot-path benchmarks.
+# Run:
+#   fast-anything inspect
+#   fast-anything scan --workload all
+#   fast-anything scan --workload cursor
+#   fast-anything scan --workload bitstream
+#   fast-anything scan --workload touch
+#   fast-anything scan --workload stream
+
+[[workload]]
+name = "all"
+run = ["python", "tools/bench_hotpaths.py", "all"]
+warmup = 1
+
+[[workload]]
+name = "cursor"
+run = ["python", "tools/bench_hotpaths.py", "cursor"]
+warmup = 1
+
+[[workload]]
+name = "bitstream"
+run = ["python", "tools/bench_hotpaths.py", "bitstream"]
+warmup = 1
+
+[[workload]]
+name = "touch"
+run = ["python", "tools/bench_hotpaths.py", "touch"]
+warmup = 1
+
+[[workload]]
+name = "stream"
+run = ["python", "tools/bench_hotpaths.py", "stream"]
+warmup = 1
+
+[checks]
+test = ["python", "-m", "unittest", "discover", "-s", "tests"]
+
+[proof]
+runs = 7
+fuzz = 0
+max_memory_growth = "40%"

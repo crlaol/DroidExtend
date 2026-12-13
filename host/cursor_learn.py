@@ -33,6 +33,7 @@ from ctypes import wintypes as wt
 import cursor_fix
 import i18n
 import paths
+from _accel import ACCEL as _ACCEL
 from version import APP_VERSION
 
 # The system cursors, in the order they are walked.  These are the IDC_*
@@ -195,6 +196,8 @@ def _mono_bgra(mask, w, h):
     the screen to invert itself -- there is no colour for that, so it is
     recorded separately and left transparent here.
     """
+    if _ACCEL is not None:
+        return _ACCEL.mono_bgra_from_rows(mask, w, h)
     px = bytearray(w * h * 4)
     counts = {"clear": 0, "black": 0, "white": 0, "invert": 0}
     for y in range(h):
@@ -263,6 +266,13 @@ def _learn_one(cursor_id, kind):
             px = _color_bgra(info.hbmColor, w, hh)
             if px is None:
                 return None
+        elif _ACCEL is not None and total_h >= hh * 2:
+            width_bytes = ((w + 31) // 32) * 4
+            buf = ctypes.create_string_buffer(width_bytes * total_h)
+            if gdi32.GetBitmapBits(info.hbmMask, width_bytes * total_h, buf) <= 0:
+                return None
+            px, counts = _ACCEL.mono_bgra_from_bits(buf.raw, width_bytes, w, hh)
+            entry.update(counts)
         else:
             mask = _rows(info.hbmMask, w, total_h)
             if mask is None:
@@ -288,6 +298,11 @@ def _bmp24(path, w, h, px, back=(206, 208, 212)):
     The pixels are BGRA with real alpha; compositing onto grey is what makes
     a cursor with a shadow legible in a picture viewer that ignores alpha.
     """
+    if _ACCEL is not None:
+        raw = _ACCEL.bmp24_encode(w, h, px, back)
+        with open(path, "wb") as f:
+            f.write(raw)
+        return
     stride = (w * 3 + 3) & ~3
     pad = stride - w * 3
     data = bytearray()

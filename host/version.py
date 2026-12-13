@@ -34,7 +34,6 @@ REPO = "Blank2007/DroidExtend"
 REPO_URL = "https://github.com/" + REPO
 RELEASES_URL = REPO_URL + "/releases"
 ISSUES_URL = REPO_URL + "/issues"
-LATEST_RELEASE_API = "https://api.github.com/repos/%s/releases/latest" % REPO
 # 1.8.3: the Huawei/HarmonyOS checklist lives in the repo, not in the program --
 # it is long, it changes with each vendor firmware, and it is the one document a
 # user with a broken device actually needs to read on a phone screen.

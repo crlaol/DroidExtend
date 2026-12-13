@@ -93,19 +93,49 @@ def run(cmd, **kw):
     return p.stdout
 
 
+def _ver_tuple(name):
+    return tuple(int(x) for x in re.findall(r"\d+", name)) or (0,)
+
+
+def find_sdk(explicit=None):
+    """Locate an Android SDK with build-tools and a platform android.jar."""
+    candidates = [
+        explicit or "",
+        os.path.join(TOOLS, "sdk"),
+        os.environ.get("ANDROID_HOME") or "",
+        os.environ.get("ANDROID_SDK_ROOT") or "",
+        os.path.join(os.environ.get("LOCALAPPDATA") or "", "Android", "Sdk"),
+    ]
+    for sdk in candidates:
+        if not sdk or not os.path.isdir(sdk):
+            continue
+        bt_root = os.path.join(sdk, "build-tools")
+        pl_root = os.path.join(sdk, "platforms")
+        if not (os.path.isdir(bt_root) and os.path.isdir(pl_root)):
+            continue
+        bts = [os.path.join(bt_root, d) for d in os.listdir(bt_root)
+               if os.path.isfile(os.path.join(bt_root, d, "aapt2.exe"))]
+        jars = [os.path.join(pl_root, d, "android.jar") for d in os.listdir(pl_root)
+                if os.path.isfile(os.path.join(pl_root, d, "android.jar"))]
+        if bts and jars:
+            bts.sort(key=lambda p: _ver_tuple(os.path.basename(p)), reverse=True)
+            jars.sort(key=lambda p: _ver_tuple(os.path.basename(os.path.dirname(p))), reverse=True)
+            return sdk, bts[0], jars[0]
+    raise SystemExit("Android SDK not found -- pass --sdk <dir>, set ANDROID_HOME, "
+                     "or run tools/provision2.py")
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--clean", action="store_true")
     ap.add_argument("--debug", action="store_true", help="skip signing (unsigned apk)")
+    ap.add_argument("--sdk", default="", help="path to Android SDK (defaults to tools/sdk or ANDROID_HOME)")
     a = ap.parse_args()
 
     jdk = find_jdk()
-    sdk = os.path.join(TOOLS, "sdk")
-    bt = os.path.join(sdk, "build-tools", "34.0.0")
-    android_jar = os.path.join(sdk, "platforms", "android-34", "android.jar")
-    for p in (bt, android_jar):
-        if not os.path.exists(p):
-            raise SystemExit("missing %s - run tools/provision2.py first" % p)
+    sdk, bt, android_jar = find_sdk(a.sdk)
+    log("SDK: %s  (build-tools %s, %s)" % (
+        sdk, os.path.basename(bt), os.path.basename(os.path.dirname(android_jar))))
 
     javac = java_tool(jdk, "javac")
     java = java_tool(jdk, "java")

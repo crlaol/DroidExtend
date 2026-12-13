@@ -34,6 +34,8 @@ both languages inline: the Chinese is kept and the English follows it directly.
 ```
 host/       the Windows side — Python; the interface is host/webui/ (pywebview plus the
             HTML/CSS in host/webui/web), shipped inside the exe with WebView2 and .NET
+native/     optional Rust PyO3 accelerator (native/dx_accel/, built to host/_dx_accel.pyd
+            by native/build.py) with automatic pure-Python fallback in host/_accel.py
 android/    the phone side — plain Java, no Gradle; android/build.py drives aapt2/javac/d8
 tools/      dev scripts, plus the bundled ffmpeg / adb / Android SDK / display driver
 assets/     the intro artwork (SVG source + PNG exports, one per language) + donate QR codes
@@ -48,6 +50,9 @@ compiles, but nothing starts it: the program launches `host/webui/main.py`.
 ```powershell
 # phone side only (needs the bundled SDK)
 python android\build.py
+
+# Rust native accelerator (optional; host/ falls back to pure Python if absent)
+python native\build.py
 
 # rebuild the three products at a version: APK, exe + _internal, installer
 python -c "import sys; sys.path.insert(0, 'tools'); import release; release.set_version('2.4.7'); release.build_apk(); release.build_exe(); release.build_installer('2.4.7')"

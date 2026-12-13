@@ -16,6 +16,8 @@ real cursor never looks like that -- an arrow, an I-beam and a hand all fill wel
 under 85 % of their own bounding box, whatever size the shape is.
 """
 
+from _accel import ACCEL as _ACCEL
+
 MODE_KEEP = 0
 MODE_FIXED = 1
 MODE_DROP = 2
@@ -35,6 +37,8 @@ def analyse(w, h, px, apply=False):
     rewrites them; otherwise the result carries the rewritten copy in
     "pixels" and the input is left alone.
     """
+    if _ACCEL is not None:
+        return _ACCEL.cursor_analyse(w, h, px, apply)
     n = w * h
     res = {"width": w, "height": h, "mode": MODE_KEEP}
     if w < 3 or h < 3 or len(px) < n * 4:
@@ -201,6 +205,8 @@ def fingerprint(w, h, px):
     while a cursor pack swap, a DPI change or a differently designed pointer
     breaks it and the shape is looked at again.
     """
+    if _ACCEL is not None:
+        return _ACCEL.cursor_fingerprint(w, h, px)
     n = w * h
     if w <= 0 or h <= 0 or len(px) < n * 4:
         return ""

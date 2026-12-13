@@ -1,35 +1,42 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
+    <!-- DroidExtend Android MD3 Tonal Palette — synchronized with desktop dark mode. -->
+    <color name="md_surface">#FF111418</color>
+    <color name="md_surface_low">#FF181C21</color>
+    <color name="md_surface_container">#FF1F242B</color>
+    <color name="md_surface_high">#FF272D36</color>
+    <color name="md_surface_highest">#FF313945</color>
+    <color name="md_log_bg">#FF14181D</color>
 
-    <!-- HUD palette.  Kept here so the drawn overlay and the settings sheet
-         cannot drift apart.
+    <color name="md_primary">#FFA0C9F0</color>
+    <color name="md_on_primary">#FF0B2F4F</color>
+    <color name="md_primary_container">#FF1D4264</color>
+    <color name="md_on_primary_container">#FFD4E4F7</color>
 
-         The values are the host window's dark palette (host/theme.py): #0E0F12
-         window, #17181B card, #ECECEC text, #9EA1AA secondary, #26282C rule,
-         #10A37F status, #3FD1A5 success.  The phone is a display for that
-         window, so it speaks the same greys: one saturated colour, the status
-         dot, and nothing else. -->
-    <color name="hud_panel">#F50E0F12</color>
-    <color name="hud_stroke">#3DFFFFFF</color>
-    <color name="hud_text">#FFECECEC</color>
-    <color name="hud_dim">#FF9EA1AA</color>
-    <color name="hud_faint">#FF6E7178</color>
-    <color name="hud_good">#FF3FD1A5</color>
-    <color name="hud_warn">#FFE0A93B</color>
-    <color name="hud_bad">#FFE06C65</color>
-    <color name="hud_green">#FF10A37F</color>
+    <color name="md_on_surface">#FFE3E8EE</color>
+    <color name="md_on_surface_variant">#FF99A3B0</color>
+    <color name="md_on_surface_muted">#FF6F7A87</color>
+    <color name="md_outline">#FF7D8896</color>
+    <color name="md_outline_variant">#FF2D343E</color>
 
-    <!-- Read-out over live video: light text, hard shadow, no panel. -->
-    <color name="hud_light">#FFECECEC</color>
-    <color name="hud_light_dim">#FF9EA1AA</color>
-    <color name="hud_shadow">#A6000000</color>
+    <color name="md_good">#FF79D2B0</color>
+    <color name="md_good_container">#FF133A2D</color>
+    <color name="md_on_good_container">#FFB5ECD7</color>
 
-    <!-- Settings sheet: an opaque card, so it uses the host's card/field/rule
-         values rather than translating them onto a translucent sheet. -->
-    <color name="sheet_bg">#F50E0F12</color>
-    <color name="sheet_row">#FF141519</color>
-    <color name="sheet_line">#FF2A2C31</color>
-    <color name="accent">#FFECECEC</color>
-    <color name="accent_ink">#FF0E0F12</color>
-    <color name="check_tint">#FFB9BCC2</color>
+    <color name="md_warn">#FFE6BF67</color>
+    <color name="md_warn_container">#FF3A2D11</color>
+    <color name="md_on_warn_container">#FFF7DF9E</color>
+
+    <color name="md_bad">#FFF2B4B0</color>
+
+    <color name="md_scrim">#9E090C10</color>
+    <color name="md_ripple">#24D4E4F7</color>
+
+    <!-- HUD overlay translucent tonal surfaces over live video -->
+    <color name="hud_pill_bg">#CC181C21</color>
+    <color name="hud_pill_stroke">#26E3E8EE</color>
+    <color name="hud_fab_bg">#CC1F242B</color>
+    <color name="hud_fab_pressed">#EB1D4264</color>
+    <color name="hud_fab_stroke">#2CE3E8EE</color>
+    <color name="hud_fab_stroke_pressed">#66A0C9F0</color>
 </resources>
