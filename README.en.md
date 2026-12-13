@@ -26,7 +26,40 @@ You can drag windows off your laptop screen onto the phone and drive them with t
 
 ---
 
-> ### 🤖 The code in this repo was written by AI
+## Changes in This Fork
+
+This repository ([@crlaol/DroidExtend](https://github.com/crlaol/DroidExtend)) builds on top of upstream [Blank2007/DroidExtend](https://github.com/Blank2007/DroidExtend) (`v2.4.9`) with the following improvements and refactors:
+
+### 1. Optional Rust Native Hot-Path Accelerator (`native/dx_accel` + `host/_accel.py`)
+* Added a **PyO3** + **memchr** Rust extension crate under `native/dx_accel` (built to `host/_dx_accel.pyd` via `python native/build.py`), loaded automatically by `host/_accel.py`. When absent or when `DROIDEXTEND_NO_RUST=1` is set, every caller falls back seamlessly to the pure-Python path while preserving **bit-for-bit parity**.
+* Accelerates five latency- and CPU-sensitive host paths:
+  * **Bitstream access-unit splitting**: H.264 / HEVC Annex-B and raw AV1 OBU access-unit splitting (stateless and incremental `BitstreamSplitter`);
+  * **Thumbnail matching**: mean absolute difference (`meandiff`) for `ddagrab` output identification;
+  * **Cursor fix & fingerprinting**: slab detection, flood-fill backdrop removal, fingerprinting, 1bpp-to-BGRA conversion, and BMP24 encoding;
+  * **Touch wire decoding**: batch decoding of 9-byte touch records and burst `MOVE` coalescing;
+  * **DXS3 frame batch packing**: single-allocation wire framing (`pack_dxs3_frames`).
+* Added offline deterministic hot-path benchmarks (`tools/bench_hotpaths.py`, `fast.toml`) and bit-for-bit parity tests (`tests/test_rust_accel.py`).
+
+### 2. End-to-End AV1 Codec Support & Android Decoder Hot-Path Optimizations
+* Host side (`host/capture.py`, `host/session.py`): completed AV1 encoder support (`av1_nvenc`, `av1_amf`, `av1_qsv`, `libsvtav1`) and AV1 OBU temporal-unit splitting, and fixed edge cases in 4-byte Annex-B start codes, multi-slice pictures, and binding SPS / PPS / VPS parameter sets to keyframes.
+* Phone side (`StreamClient.java`, `VideoDecoder.java`): added `CODEC_AV1` handshake detection and hardware decoding support; switched 120 fps hot-path stats tracking to a zero-boxing power-of-two primitive ring buffer, fixed concurrent access between `flush()` and the drain thread, and moved uplink notes/telemetry onto a dedicated queue thread (`upQueue`) so uplink writes never stall frame reads.
+
+### 3. Material Design 3 UI Refresh on Both Desktop WebUI and Android
+* Desktop WebUI (`host/webui/web/`): redesigned around a minimalist **Material Design 3** utility aesthetic with low-saturation tonal surfaces (Mineral Slate dark / Pixel Airy light), card-based sections (device status & live telemetry card, picture parameters & control card, activity log card), and unified linear SVG icons; fixed title-bar button hit-test geometry (`host/webui/window.py`).
+* Android client: added zero-dependency native MD3 primitives and modal sheets (`Md3Ui.java`, `SettingsSheet.java`, API 21+), extracting display settings, language picker, and privacy terms out of `MainActivity.java`; optimized `HudView.java` with cached layouts/readouts (zero allocations in `onDraw`) and refined `InputQueue.java` wire packing and sequence tracking.
+
+### 4. Surgical Windows Display Topology Attach & Host Reliability Fixes
+* Reworked CCD virtual display attachment (`host/win_display.py`, `host/session.py`) to use surgical `SDC_USE_SUPPLIED_DISPLAY_CONFIG` path submission instead of global `SDC_TOPOLOGY_EXTEND`, recording the pre-enable active target baseline and automatically pruning displays unintentionally woken by Windows PnP (such as a disabled laptop panel when using an external monitor).
+* Speeded up virtual display driver device enumeration (`host/vdd.py`) by querying `pnputil /enum-devices /class Display /ids` first (~30 ms, parsing both English and Chinese output) before falling back to PowerShell.
+* Fixed cold adb daemon banner parsing and `reverse_remove_all(None)` handling in `host/adb.py`, fixed `theme` and `auto_extra` persistence in `host/settings.py`, and added regression tests in `tests/test_regressions.py` and `android/test/InputQueueTest.java`.
+
+### 5. Legacy Cleanup & Removal of In-App Auto-Updater
+* Removed the legacy pre-2.4.2 Tkinter UI files (`host/app.py`, `host/ui_kit.py`, `host/frameless.py`, `host/theme.py`, `host/anim.py`, `tools/gui_test.py`).
+* Removed the GitHub in-app auto-updater (`host/update.py`, `tests/test_update.py`, and update hooks in `Core` / `Bridge`), and updated `tools/release.py` to build and bundle `_dx_accel` automatically when Cargo is available.
+
+---
+
+> ### 🤖 Upstream note: the original codebase was written by AI
 >
 > **Every line of source was written by an AI coding agent** — inside **DeepSeek Harness**, using the
 > **deepseek-flash** model, written from scratch in a handful of sessions between 2026-10-10 and
@@ -52,7 +85,8 @@ You can drag windows off your laptop screen onto the phone and drive them with t
 | 🧹 **Stop and it is gone** | Hit `停止` (Stop), or quit the program, and the virtual display is removed from the system immediately — no ghost monitor left behind. Pulling the cable without stopping leaves the screen in place for now; stop once after reconnecting and it goes |
 | 🎛️ **Fully hardware-accelerated pipeline** | Native capture (zero-copy desktop duplication) → `h264_nvenc` (GPU encoding) → `MediaCodec` (phone hardware decoding); capture and encoding barely touch the CPU. Without an NVIDIA card it falls back to ffmpeg `ddagrab` automatically |
 | 📦 **Works out of the box** | A 41 MB installer with ffmpeg / adb / the driver / the APK all inside — nothing else to prepare after installing |
-| 🔄 **In-app updates** | "Check for updates" downloads the new version right there in the app and verifies size / SHA256 / file format — **if verification fails, it doesn't install**; no browser required |
+| 🦀 **Optional Rust acceleration** | Adds `native/dx_accel` (PyO3) to accelerate bitstream splitting, touch decoding, cursor cleanup, and DXS3 framing with automatic pure-Python fallback |
+| 🎨 **MD3 UI on both ends** | Minimalist Material Design 3 refresh for both the desktop WebUI and the zero-dependency native Android client (API 21+) |
 
 > **Just want the ready-made binaries?**
 > * Installer ⬇️ **[the latest release](https://github.com/Blank2007/DroidExtend/releases/latest)** (named like `DroidExtend-Setup-2.4.6.exe`, 41 MB)
@@ -539,54 +573,62 @@ droid-extend/
 ├─ tools/installer/
 │   └─ DroidExtend.iss           ← Inno Setup script for the installer
 ├─ host/                          ← Windows side (Python)
-│   ├─ webui/                    the current interface (since 2.4.2): a WebView2 page plus the Python bridge
+│   ├─ webui/                    the current interface (MD3 style): a WebView2 page plus the Python bridge
 │   │   ├─ main.py               entry point: window, tray, core
-│   │   ├─ core.py               everything behind the page: settings, session, devices, driver, updates
+│   │   ├─ core.py               everything behind the page: settings, session, devices, driver
 │   │   ├─ bridge.py             the JS ⇄ Python method table (the page calls only this)
 │   │   ├─ window.py             native window behaviour: DWM corners, caption, single instance, system menu
 │   │   ├─ caption.py            GDI drawing for the few dozen pixels on the left of the title bar
 │   │   └─ web/                  the page itself: index.html · style.css · app.js
-│   ├─ app.py                    the pre-2.4.2 interface (Tkinter); kept for reference, no longer the entry point
+│   ├─ _accel.py                 optional Rust extension loader (falls back to pure Python when absent or DROIDEXTEND_NO_RUST=1)
 │   ├─ session.py                one casting session: display → capture → encode → USB → phone
-│   ├─ capture.py                ffmpeg command line, native capture helper, ddagrab output probing, H.264 splitting
-│   ├─ server.py                 TCP streaming server (handshake + frame queue + drop policy)
-│   ├─ touch.py                  touch injection service (SendInput absolute coordinates)
-│   ├─ win_display.py            CCD / ChangeDisplaySettingsEx wrappers (display control at the cpp level)
-│   ├─ vdd.py                    virtual display driver install and status checks
+│   ├─ capture.py                ffmpeg command line, native capture helper, ddagrab output probing, H.264/HEVC/AV1 splitting
+│   ├─ server.py                 TCP streaming server (DXS3 handshake + batched frame packing + drop policy)
+│   ├─ touch.py                  touch injection service (SendInput absolute coordinates + batch decode & MOVE coalescing)
+│   ├─ win_display.py            CCD / ChangeDisplaySettingsEx wrappers (surgical attach & PnP wake pruning)
+│   ├─ vdd.py                    virtual display driver install and status checks (fast pnputil query first)
 │   ├─ adb.py                    adb wrappers (reverse tunnels, install, launch)
 │   ├─ linkspeed.py              USB link speed test
 │   ├─ paths.py                  locate the bundled adb / ffmpeg / native capture helper / JDK / SDK, plus data
 │   ├─ settings.py               settings I/O (atomic write + allowlist + migration from the old location)
 │   ├─ applog.py                 writes DroidExtend.log (2 MB rollover, and a failure never takes the program down)
 │   ├─ apkver.py                 reads versionCode / versionName out of the APK (used to compare the phone side since 1.8.5)
-│   ├─ update.py                 checks GitHub for the latest Release
 │   ├─ manual.py                 the body text of the in-app user manual
 │   └─ version.py                version number and repository URL (change once, applies everywhere)
+├─ native/                        ← optional Rust native hot-path accelerator (PyO3)
+│   ├─ build.py                  build script producing host/_dx_accel.pyd
+│   └─ dx_accel/                 Rust crate (Cargo.toml · Cargo.lock · src/lib.rs)
 ├─ android/                       ← phone side (pure Java, no Gradle)
 │   ├─ src/com/droidextend/MainActivity.java
-│   ├─ src/com/droidextend/StreamClient.java
-│   ├─ src/com/droidextend/VideoDecoder.java
+│   ├─ src/com/droidextend/Md3Ui.java        pure-Android MD3 UI primitives & linear icons (API 21+)
+│   ├─ src/com/droidextend/SettingsSheet.java display settings, language picker & privacy terms sheets
+│   ├─ src/com/droidextend/StreamClient.java DXS3 handshake (AVC / HEVC / AV1) & dedicated uplink queue
+│   ├─ src/com/droidextend/VideoDecoder.java MediaCodec hardware decode & zero-boxing ring-buffer stats
 │   ├─ src/com/droidextend/InputClient.java
-│   ├─ src/com/droidextend/HudView.java      status overlay + draggable settings button (all hand-drawn)
+│   ├─ src/com/droidextend/InputQueue.java   touch event queue (coalesces MOVE events to latest position)
+│   ├─ src/com/droidextend/HudView.java      status overlay + draggable settings button (cached zero-alloc onDraw)
 │   ├─ src/com/droidextend/Stats.java        per-frame statistics
 │   ├─ src/com/droidextend/AppLog.java       logging switch and file output
 │   ├─ src/com/droidextend/Prefs.java        toggles, button size and position, screen direction
 │   ├─ AndroidManifest.xml
 │   └─ build.py                  one-shot build: aapt2 → javac → d8 → package → apksigner
-├─ tools/                         ← bundled toolchain and install scripts
+├─ tools/                         ← bundled toolchain, benchmarks, and install scripts
+│   ├─ bench_hotpaths.py         offline deterministic CPU & streaming hot-path benchmark
 │   ├─ platform-tools/adb.exe
 │   ├─ ffmpeg/bin/ffmpeg.exe
 │   ├─ native/DroidCapture.exe    ← the default capture helper since 2.0.0 (source in the same folder)
 │   ├─ sdk/                      Android build-tools 34.0.0 + platform 34
 │   ├─ vdd/                      Virtual Display Driver driver files + nefcon
 │   └─ vdd_install.ps1           driver install script (administrator)
+├─ fast.toml                      ← hot-path benchmark & verification config
 ├─ assets/                        ← the intro artwork (one per language: SVG source + PNG exports)
 ├─ README.md                      ← the Chinese README
 ├─ README.en.md                   ← this file (English)
 ├─ 开发日志.md                    ← the development log (Chinese)
 ├─ CHANGELOG.en.md                ← the English version of the above
 ├─ AGENTS.md                      ← notes for the next person or AI touching this repo
-└─ 第三方组件许可.txt             ← the licence notice shipped with the installer
+├─ 第三方组件许可.txt             ← the licence notice shipped with the installer (Chinese)
+└─ tests/                        ← host unit tests (regressions & Rust/Python parity)
 ```
 
 ---
@@ -690,7 +732,9 @@ this problem.
 
 
 **Q: How do I upgrade to a new version?**
-A: Under `≡ → Settings → About` press "Check for updates" (with 「启动时自动检查新版本」 ticked the program also checks by itself). The program reads the latest version number from GitHub, lists the
+A: *(Note: this fork removed the in-app auto-updater `host/update.py`; pull the latest commits with `git pull` or rebuild/download manually.)*
+
+Upstream note: Under `≡ → Settings → About` press "Check for updates" (with 「启动时自动检查新版本」 ticked the program also checks by itself). The program reads the latest version number from GitHub, lists the
 release notes when there's something newer, and "Download and install" **downloads, verifies, installs and restarts
 all inside the app** — you never have to go hunting for the installer in a browser.
 Before downloading it checks, in order: the URL must be an official GitHub domain (https), the official source must
@@ -814,7 +858,7 @@ python -m PyInstaller --noconfirm --clean --onedir --windowed --uac-admin `
   --name DroidExtend --icon ".\DroidExtend.ico" `
   --paths ".\host" --paths ".\host\webui" `
   --add-data ".\host\webui\web;web" `
-  --collect-all webview --hidden-import clr `
+  --collect-all webview --hidden-import clr --hidden-import _dx_accel `
   --distpath ".\tools\pybuild\out" `
   --workpath ".\tools\pybuild\work" `
   --specpath ".\tools\pybuild" `
@@ -826,10 +870,25 @@ Three flags are easy to forget: `--uac-admin` (the exe has to run elevated -- it
 next to itself and installs the driver, which is why a plain double-click shows one UAC prompt),
 `--paths .\host\webui` (the `core`/`bridge`/`window`/`caption` modules live there, not under `host/`), and
 `--add-data` with the `web` folder (the interface is plain HTML/CSS; leave it out and the window comes up
-blank). The entry point is `host\webui\main.py` -- `host\app.py` is the interface used up to 2.4.2.
+blank). The entry point is `host\webui\main.py`.
 
 You must use `--onedir` rather than `--onefile`: a single-file build self-extracts into `%TEMP%` on every launch,
 and in a restricted environment it fails outright with `Could not create temporary directory!`.
+
+### Building the optional Rust native accelerator & running tests / benchmarks
+
+If you have the Rust toolchain (`cargo`) installed, you can compile the optional hot-path extension `host/_dx_accel.pyd` (the app falls back to pure Python automatically if absent):
+
+```powershell
+# Build the optional Rust native extension
+python native\build.py
+
+# Run host unit tests (regressions & Rust/Python bit-for-bit parity)
+python -m unittest discover -s tests -t .
+
+# Run offline hot-path benchmarks (set DROIDEXTEND_NO_RUST=1 to compare pure Python)
+python tools\bench_hotpaths.py
+```
 
 ---
 
@@ -884,6 +943,7 @@ all:
 | **Microsoft Edge WebView2** | Renders the interface (since 2.4.2 the UI is HTML/CSS shown in the WebView2 that ships with Windows) | Free redistributable component (Microsoft) | [learn.microsoft.com](https://learn.microsoft.com/microsoft-edge/webview2/) |
 | **pywebview / pythonnet** | Bridges WebView2 into Python and lets JS and Python call each other | BSD-3-Clause / MIT | [pywebview](https://pywebview.flowrl.com/) · [pythonnet](https://pythonnet.github.io/) |
 | **PyInstaller** | Packaging into `DroidExtend.exe` | GPL-2.0 + bootloader exception | [pyinstaller.org](https://pyinstaller.org/) |
+| **PyO3 / memchr (Rust)** | Optional native hot-path accelerator `native/dx_accel` (bitstream splitting, cursor cleanup, touch decoding, DXS3 framing) | MIT / Apache-2.0 (`memchr`: MIT / Unlicense) | [pyo3.rs](https://pyo3.rs/) · [BurntSushi/memchr](https://github.com/BurntSushi/memchr) |
 | **Inno Setup** | Generating the installer | Inno Setup License | [jrsoftware.org](https://jrsoftware.org/isinfo.php) |
 
 The full license texts, copyright notices and exactly what is distributed for each component are written up in

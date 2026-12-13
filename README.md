@@ -26,7 +26,40 @@
 
 ---
 
-> ### 🤖 这个仓库的代码是 AI 写的
+## 本仓库相对上游的改动
+
+本仓库（[@crlaol/DroidExtend](https://github.com/crlaol/DroidExtend)）基于上游 [Blank2007/DroidExtend](https://github.com/Blank2007/DroidExtend)（`v2.4.9`）进行二次开发与重构，主要改动包括：
+
+### 1. 可选 Rust 原生热路径加速模块（`native/dx_accel` + `host/_accel.py`）
+* 新增基于 **PyO3** 与 **memchr** 的 Rust 扩展模块 `native/dx_accel`（运行 `python native/build.py` 编译为 `host/_dx_accel.pyd`），由 `host/_accel.py` 自动加载；未编译或设置环境变量 `DROIDEXTEND_NO_RUST=1` 时无缝回退至纯 Python 实现，且与纯 Python 路径保持**逐比特兼容**。
+* 覆盖 5 条主机端高延迟 / 高 CPU 敏感热路径：
+  * **码流访问单元切分**：H.264 / HEVC Annex-B 与 AV1 裸 OBU 访问单元切分（支持无状态与增量 `BitstreamSplitter`）；
+  * **屏幕识别缩略图比对**：`ddagrab` 候选输出缩略图的平均绝对差计算（`meandiff`）；
+  * **光标异常修复与指纹**：光标黑底块检测、泛洪背景清除、指纹生成、1bpp 转 BGRA 与 BMP24 编码；
+  * **触摸报文解码**：9 字节触摸协议批量解码与突发 `MOVE` 事件合并；
+  * **DXS3 帧批量封包**：单次分配完成帧头与负载打包（`pack_dxs3_frames`）。
+* 配套新增离线确定性热路径基准脚本 `tools/bench_hotpaths.py`、`fast.toml` 压测配置，以及 `tests/test_rust_accel.py` 逐比特一致性测试。
+
+### 2. AV1 端到端编解码支持与解码热路径优化
+* 主机端（`host/capture.py`、`host/session.py`）完善 AV1 编码路径（`av1_nvenc`、`av1_amf`、`av1_qsv`、`libsvtav1`）及 AV1 OBU 时间单元切分；修复 H.264 / HEVC 4 字节起始码、多片（multi-slice）画面及 SPS / PPS / VPS 与关键帧绑定的切分边界问题。
+* 手机端（`StreamClient.java`、`VideoDecoder.java`）新增 `CODEC_AV1` 握手识别与硬解支持；解码统计改用无装箱原始类型 2 的幂环形缓冲以降低 120 fps 热路径 GC 压力，修复 `flush()` 与 drain 线程并发访问问题，并将统计/控制回传拆至独立上行队列线程（`upQueue`），避免阻塞视频帧读取。
+
+### 3. 桌面端 WebUI 与手机端 Material Design 3 界面重塑
+* 桌面端（`host/webui/web/`）按 **Material Design 3** 极简工具风格重构：采用低饱和度色阶表面（深色 Mineral Slate / 浅色 Pixel Airy）、卡片化分区（设备状态与实时指标卡、画面参数与控制卡、运行日志卡）以及统一线性 SVG 图标，并修正了标题栏右侧按钮命中区域宽度计算（`host/webui/window.py`）。
+* 手机端新增零外部依赖的纯原生（API 21+）MD3 UI 组件与弹窗模块 `Md3Ui.java`、`SettingsSheet.java`，从 `MainActivity.java` 解耦出显示设置、语言选择和隐私条款弹窗；优化 `HudView.java` 绘制缓存（`onDraw` 零内存分配）及 `InputQueue.java` 触摸事件打包与序列号维护。
+
+### 4. Windows 显示拓扑精准挂载与主机端健壮性修复
+* 重构 CCD 虚拟屏挂载流程（`host/win_display.py`、`host/session.py`）：统一使用精确路径提交（`SDC_USE_SUPPLIED_DISPLAY_CONFIG`），不再触发全局 `SDC_TOPOLOGY_EXTEND`，并在启用驱动前记录活动显示目标基线，自动裁剪因 PnP 触发而被意外唤醒的已关闭屏幕（例如外接显示器时处于关闭状态的笔记本内屏）。
+* 优化虚拟显示驱动设备枚举（`host/vdd.py`）：优先使用 `pnputil /enum-devices /class Display /ids`（约 30 ms，兼容中英文输出解析）替代慢速 PowerShell 查询。
+* 修复 `host/adb.py` 冷启动守护进程横幅误解析与 `reverse_remove_all(None)` 边界问题、修正 `host/settings.py` 主题与启动参数持久化；新增 `tests/test_regressions.py` 主机侧回归测试套件并扩展 `android/test/InputQueueTest.java`。
+
+### 5. 精简历史遗留代码与移除内置自动更新
+* 彻底移除 2.4.2 之前遗留的旧版 Tkinter 界面代码（`host/app.py`、`host/ui_kit.py`、`host/frameless.py`、`host/theme.py`、`host/anim.py`、`tools/gui_test.py`）。
+* 移除 GitHub 程序内自动更新模块（`host/update.py`、`tests/test_update.py` 及 `Core` / `Bridge` 中的更新逻辑）；更新 `tools/release.py`，在打包 exe 时自动尝试编译并打包可选的 `_dx_accel` 扩展。
+
+---
+
+> ### 🤖 原上游仓库说明（AI 编写）
 >
 > **全部源代码由 AI 编码代理编写**——在 **DeepSeek Harness** 里、用 **deepseek-flash** 模型，
 > 于 2026-10-10 至 2026-10-16 的几次会话内从零写完，此后每个版本都由它在同一个仓库里继续维护。
@@ -47,7 +80,8 @@
 | 🧹 **停止即消失** | 点「停止」或直接退出程序，虚拟屏立刻从系统里摘掉，不留幽灵显示器；只拔线没点停止时，屏会先留在系统里，重连后点一次停止就收回 |
 | 🎛️ **全硬件链路** | 原生采集(零拷贝桌面复制) → `h264_nvenc`(GPU 编码) → `MediaCodec`(手机硬解)，采集编码几乎不吃 CPU；没有 NVIDIA 卡时自动回落 ffmpeg `ddagrab` |
 | 📦 **开箱即用** | 41 MB 的安装包，ffmpeg / adb / 驱动 / APK 全在里面，装完不用再准备任何东西 |
-| 🔄 **程序内更新** | 「检查更新」直接在程序里下载新版本，校验大小 / SHA256 / 文件格式，**校验不过就不装**，不用自己跑浏览器 |
+| 🦀 **可选 Rust 加速** | 本仓库新增 `native/dx_accel` PyO3 原生扩展，加速码流切分、触摸解码、光标修复与 DXS3 封包，缺失时自动回落纯 Python |
+| 🎨 **MD3 双端界面** | 桌面 WebUI 与手机端均采用 Material Design 3 极简工具风格（手机端为纯原生 API 21+ 零外部依赖实现） |
 
 > **想直接拿现成的？**
 > * 安装程序 ⬇️ **[最新版本](https://github.com/Blank2007/DroidExtend/releases/latest)**（文件名形如 `DroidExtend-Setup-2.4.6.exe`，41 MB）
@@ -448,48 +482,54 @@ droid-extend/
 ├─ tools/installer/
 │   └─ DroidExtend.iss           ← 安装程序的 Inno Setup 脚本
 ├─ host/                          ← Windows 端（Python）
-│   ├─ webui/                    现在的界面（2.4.2 起）：WebView2 页面 + Python 桥
+│   ├─ webui/                    现在的界面（MD3 风格）：WebView2 页面 + Python 桥
 │   │   ├─ main.py               程序入口：建窗口、接托盘、启动核心
-│   │   ├─ core.py               界面背后的那一层：设置、会话、设备、驱动、更新
+│   │   ├─ core.py               界面背后的那一层：设置、会话、设备、驱动
 │   │   ├─ bridge.py             JS ⇄ Python 的方法表（页面只调这里）
 │   │   ├─ window.py             原生窗口行为：DWM 圆角、标题栏、单实例、系统菜单
 │   │   ├─ caption.py            用 GDI 画标题栏左边那几十像素（D 徽标那一块）
 │   │   └─ web/                  页面本身：index.html · style.css · app.js
-│   ├─ app.py                    2.4.2 之前的旧界面（Tkinter），保留备查，已不是入口
+│   ├─ _accel.py                 可选 Rust 扩展加载器（失败或设 DROIDEXTEND_NO_RUST=1 时回落纯 Python）
 │   ├─ session.py                一次投屏会话：显示 → 采集 → 编码 → USB → 手机
-│   ├─ capture.py                ffmpeg 命令行、原生采集器调用、ddagrab 输出探测、H.264 访问单元切分
-│   ├─ server.py                 TCP 推流服务（握手 + 帧队列 + 丢帧策略）
-│   ├─ touch.py                  触摸注入服务（SendInput 绝对坐标）
-│   ├─ win_display.py            CCD / ChangeDisplaySettingsEx 封装（cpp 级显示控制）
-│   ├─ vdd.py                    虚拟显示驱动的安装与状态检查
+│   ├─ capture.py                ffmpeg 命令行、原生采集器调用、ddagrab 输出探测、H.264/HEVC/AV1 切分
+│   ├─ server.py                 TCP 推流服务（DXS3 握手 + 帧批量打包 + 丢帧策略）
+│   ├─ touch.py                  触摸注入服务（SendInput 绝对坐标 + 批量解码与 MOVE 合并）
+│   ├─ win_display.py            CCD / ChangeDisplaySettingsEx 封装（精准路径挂载与防误唤醒）
+│   ├─ vdd.py                    虚拟显示驱动的安装与状态检查（优先 pnputil 快速查询）
 │   ├─ adb.py                    adb 封装（reverse 隧道、安装、启动）
 │   ├─ linkspeed.py              USB 链路测速
 │   ├─ paths.py                  定位随包的 adb / ffmpeg / 原生采集器 / JDK / SDK，以及数据目录
 │   ├─ settings.py               设置的读写（原子写 + 白名单 + 旧位置迁移）
 │   ├─ applog.py                 写 DroidExtend.log（2 MB 滚动，失败绝不拖垮程序）
 │   ├─ apkver.py                 读 APK 里的 versionCode / versionName（1.8.5 起用来比对手机端）
-│   ├─ update.py                 查 GitHub 最新 Release
 │   ├─ manual.py                 软件内使用说明的正文
 │   └─ version.py                版本号与仓库地址（一处改、处处生效）
+├─ native/                        ← 可选 Rust 原生热路径加速模块（PyO3）
+│   ├─ build.py                  构建脚本：编译并输出 host/_dx_accel.pyd
+│   └─ dx_accel/                 Rust crate（Cargo.toml · Cargo.lock · src/lib.rs）
 ├─ android/                       ← 手机端（纯 Java，无 Gradle）
 │   ├─ src/com/droidextend/MainActivity.java
-│   ├─ src/com/droidextend/StreamClient.java
-│   ├─ src/com/droidextend/VideoDecoder.java
+│   ├─ src/com/droidextend/Md3Ui.java        纯原生 MD3 视觉组件与线性图标（API 21+）
+│   ├─ src/com/droidextend/SettingsSheet.java 显示设置、语言选择与隐私条款弹窗
+│   ├─ src/com/droidextend/StreamClient.java DXS3 握手（含 AVC / HEVC / AV1）与异步上行队列
+│   ├─ src/com/droidextend/VideoDecoder.java MediaCodec 硬解与无装箱环形缓冲统计
 │   ├─ src/com/droidextend/InputClient.java
-│   ├─ src/com/droidextend/InputQueue.java   触摸事件队列（2.4.6 起：滑动手势只留最新位置）
-│   ├─ src/com/droidextend/HudView.java      状态浮窗 + 可拖动的设置按钮（全手绘）
+│   ├─ src/com/droidextend/InputQueue.java   触摸事件队列（滑动手势只留最新位置）
+│   ├─ src/com/droidextend/HudView.java      状态浮窗 + 可拖动的设置按钮（缓存绘制零分配）
 │   ├─ src/com/droidextend/Stats.java        一帧的统计数字
 │   ├─ src/com/droidextend/AppLog.java       日志开关与落盘
 │   ├─ src/com/droidextend/Prefs.java        开关、按钮大小与位置、屏幕方向
 │   ├─ AndroidManifest.xml
 │   └─ build.py                  aapt2 → javac → d8 → 打包 → apksigner 一键构建
-├─ tools/                         ← 随包工具链与安装脚本
+├─ tools/                         ← 随包工具链、压测与安装脚本
+│   ├─ bench_hotpaths.py         离线确定性 CPU / 推流热路径性能基准测试
 │   ├─ platform-tools/adb.exe
 │   ├─ ffmpeg/bin/ffmpeg.exe
 │   ├─ native/DroidCapture.exe    ← 2.0.0 起默认的采集器（源码 DroidCapture.cpp 就在同目录）
 │   ├─ sdk/                      Android build-tools 34.0.0 + platform 34
 │   ├─ vdd/                      Virtual Display Driver 驱动文件 + nefcon
 │   └─ vdd_install.ps1           驱动安装脚本（管理员）
+├─ fast.toml                      ← 热路径基准与校验配置
 ├─ assets/                        ← 介绍图（中英各一版：SVG 源 + PNG 位图）
 ├─ README.md                      ← 这份（中文）
 ├─ README.en.md                   ← 英文版 README
@@ -498,7 +538,7 @@ droid-extend/
 ├─ AGENTS.md                      ← 给下一个改这个仓库的人／AI 的须知
 ├─ 第三方组件许可.txt             ← 随安装包一起分发的许可声明
 ├─ DroidExtend-光标诊断.zip       ← 光标显示异常时给用户跑的小工具（独立于程序）
-└─ tests/                        ← 主机侧的单元测试（python -m unittest discover -s tests -t .）
+└─ tests/                        ← 主机侧单测（含回归测试与 Rust 逐比特一致性测试）
 ```
 
 ---
@@ -588,7 +628,9 @@ DISM /Online /Cleanup-Image /RestoreHealth
 
 
 **Q：怎么升级到新版本？**
-A：`≡ → 设置 → 关于` 里点「检查更新」（勾着「启动时自动检查新版本」的话，程序每次启动时自己会查一次）。程序会去 GitHub 读最新版本号，有新版本时列出更新说明，
+A：*（注：本 fork 已移除内置自动更新模块 `host/update.py`，请通过 `git pull` 拉取最新源码或手动重新构建/下载新版。）*
+
+原上游版本说明：`≡ → 设置 → 关于` 里点「检查更新」（勾着「启动时自动检查新版本」的话，程序每次启动时自己会查一次）。程序会去 GitHub 读最新版本号，有新版本时列出更新说明，
 点「下载并安装」就**在程序里下载、校验、安装、重启**，不用自己去浏览器找安装包。
 下载前会依次检查：地址必须是 GitHub 官方域名（https）、官方必须给出 SHA256、
 字节数要和官方一致、SHA256 要匹配、文件开头必须是 `MZ`——**任何一条不过就不安装**，
@@ -697,7 +739,7 @@ python -m PyInstaller --noconfirm --clean --onedir --windowed `
   --name DroidExtend --uac-admin --icon ".\DroidExtend.ico" `
   --paths ".\host" --paths ".\host\webui" `
   --add-data ".\host\webui\web;web" `
-  --collect-all webview --hidden-import clr `
+  --collect-all webview --hidden-import clr --hidden-import _dx_accel `
   --distpath ".\tools\pybuild\out" `
   --workpath ".\tools\pybuild\work" `
   --specpath ".\tools\pybuild" `
@@ -706,6 +748,21 @@ python -m PyInstaller --noconfirm --clean --onedir --windowed `
 
 必须用 `--onedir` 而不是 `--onefile`：单文件版每次启动都要往 `%TEMP%` 自解压，
 在受限环境下会直接报 `Could not create temporary directory!`。
+
+### 构建可选 Rust 原生加速模块与运行测试 / 压测
+
+如果本机装有 Rust 工具链（`cargo`），可以编译可选的热路径加速扩展 `host/_dx_accel.pyd`（未编译时程序自动走纯 Python 实现）：
+
+```powershell
+# 编译可选 Rust 原生扩展
+python native\build.py
+
+# 运行主机侧单元测试（含回归测试与 Rust / Python 逐比特一致性测试）
+python -m unittest discover -s tests -t .
+
+# 运行离线热路径性能基准（可用 DROIDEXTEND_NO_RUST=1 对比纯 Python 路径）
+python tools\bench_hotpaths.py
+```
 
 ---
 
@@ -756,6 +813,7 @@ python -m PyInstaller --noconfirm --clean --onedir --windowed `
 | **Microsoft Edge WebView2** | 界面渲染（2.4.2 起界面是 HTML/CSS，用系统自带的 WebView2 显示） | 免费可再分发组件（微软） | [learn.microsoft.com](https://learn.microsoft.com/microsoft-edge/webview2/) |
 | **pywebview / pythonnet** | 把 WebView2 接进 Python、JS 与 Python 互相调用 | BSD-3-Clause / MIT | [pywebview](https://pywebview.flowrl.com/) · [pythonnet](https://pythonnet.github.io/) |
 | **PyInstaller** | 打包成 `DroidExtend.exe` | GPL-2.0 + bootloader exception | [pyinstaller.org](https://pyinstaller.org/) |
+| **PyO3 / memchr (Rust)** | 可选原生热路径加速扩展 `native/dx_accel`（码流切分、光标修复、触摸解码与 DXS3 封包） | MIT / Apache-2.0（`memchr` 为 MIT / Unlicense） | [pyo3.rs](https://pyo3.rs/) · [BurntSushi/memchr](https://github.com/BurntSushi/memchr) |
 | **Inno Setup** | 生成安装程序 | Inno Setup License | [jrsoftware.org](https://jrsoftware.org/isinfo.php) |
 
 许可全文、版权声明和每个组件的具体分发内容，都写在
